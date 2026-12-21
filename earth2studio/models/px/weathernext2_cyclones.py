@@ -34,6 +34,7 @@ from earth2studio.models.nn.weathernext2_fast import (
     BlockSparseAttention,
     FusedTileAttention,
     KernelProducts,
+    batched_points_mesh,
     draw_noise_in_float32,
     use_blocked_points_mesh,
     use_fast_mesh_transformer,
@@ -640,6 +641,10 @@ class _WeatherNext2Base(torch.nn.Module, AutoModelMixin, PrognosticMixin):
             if block:
                 network[constructor] = use_blocked_points_mesh(
                     network[constructor], block, settings.sender_block
+                )
+            if on_gpu and isinstance(self, WeatherNext2):
+                network[constructor] = functools.partial(
+                    batched_points_mesh, network[constructor]
                 )
         if not self.reduced_precision:
             return []
