@@ -915,6 +915,40 @@ def test_fast_step_matches_default(track_cyclones, small_config, monkeypatch):
 
 
 @pytest.mark.slow
+def test_default_cuda_rollout_keeps_fields_on_device(small_config, monkeypatch):
+    _require_device(module, "cuda:0")
+    model = _model(False, WeatherNext2).cuda()
+    x = _fast_input(model).expand_dims(ensemble=[0, 1]).copy()
+
+    def rollout():
+        model.set_rng(7)
+        y, state = model.initialize(x)
+        z, state = model.step(y + 1, state)
+        return [a.e2s.to_torch()[0].cpu().numpy() for a in (y, z)], state
+
+    with monkeypatch.context() as patch:
+        patch.setattr(model, "_device_forward", lambda x: None)
+        expected, reference = rollout()
+    _ = model._fast_layout
+
+    def unexpected(*args, **kwargs):
+        pytest.fail("Default GPU rollout rebuilt host inputs or enabled fast kernels")
+
+    monkeypatch.setattr(glue, "_jax_inputs", unexpected)
+    monkeypatch.setattr(model, "_fast_configure", unexpected)
+    actual, state = rollout()
+    for a, b in zip(expected, actual, strict=True):
+        _assert_close(b, a, 5e-3)
+    assert state.keys() == reference.keys()
+    np.testing.assert_array_equal(state["keys"], reference["keys"])
+    _assert_close(
+        state["history"].e2s.to_torch()[0].cpu().numpy(),
+        reference["history"].e2s.to_torch()[0].cpu().numpy(),
+        5e-3,
+    )
+
+
+@pytest.mark.slow
 def test_fast_step_with_times_and_ensemble_matches_default(small_config):
     times = TIME + np.array([0, 6], dtype="timedelta64[h]")
     runs = {}
