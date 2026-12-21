@@ -17,6 +17,7 @@
 import dataclasses
 import functools
 import importlib
+import inspect
 import subprocess
 import sys
 from collections import OrderedDict
@@ -1131,6 +1132,29 @@ def test_attention_follows_device_and_settings(small_config):
 
     model = _bare(fast=module.FastSettings(attention_kernel=False, attention_block=0))
     assert model._fast_attention(on_gpu=True) is None  # upstream's attention
+
+
+@pytest.mark.parametrize(
+    "cls,on_gpu",
+    [(WeatherNext2, True), (WeatherNext2, False), (WeatherNext2Cyclones, True)],
+)
+def test_fast_scatter_hint(cls, on_gpu, small_config):
+    model = _bare(cls, fast=True)
+    config = fiddle_config_io.get_fiddle_config_by_name(
+        f"weathernext2/configs/{cls.MODEL_NAME}"
+    )
+    model._fast_configure(config, on_gpu)
+    network = config.predictor_kwargs["noisy_function_kwargs"]
+    supported = (
+        "use_sorted_scatter_hint"
+        in inspect.signature(module.deep_gnn.DeepGNN.__init__).parameters
+    )
+    for name in ("points_to_mesh_model_ctor", "mesh_to_grid_model_ctor"):
+        kwargs = network[name].keywords["deep_gnn_kwargs"]
+        if cls is WeatherNext2 and on_gpu and supported:
+            assert kwargs["use_sorted_scatter_hint"] is False
+        else:
+            assert "use_sorted_scatter_hint" not in kwargs
 
 
 def test_reduced_precision_is_checked():

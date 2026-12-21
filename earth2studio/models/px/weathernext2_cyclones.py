@@ -17,6 +17,7 @@
 import copy
 import dataclasses
 import functools
+import inspect
 from collections.abc import Callable, Iterator
 from typing import Any, Literal, get_args
 
@@ -68,7 +69,13 @@ try:
     import xarray_jax
     from weathernext.cyclones import constants as cyclone_constants
     from weathernext.cyclones import direct_tracker_6h_v1_config
-    from weathernext.utils import casting, checkpoint, data_utils, fiddle_config_io
+    from weathernext.utils import (
+        casting,
+        checkpoint,
+        data_utils,
+        deep_gnn,
+        fiddle_config_io,
+    )
     from weathernext.weathernext2 import fgn
 except ImportError:
     OptionalDependencyFailure("weathernext")
@@ -76,6 +83,7 @@ except ImportError:
     chex = None
     checkpoint = None
     data_utils = None
+    deep_gnn = None
     cyclone_constants = None
     direct_tracker_6h_v1_config = None
     fgn = None
@@ -633,10 +641,20 @@ class _WeatherNext2Base(torch.nn.Module, AutoModelMixin, PrognosticMixin):
             network["mesh_model_ctor"] = use_fast_mesh_transformer(
                 network["mesh_model_ctor"], attention
             )
+        # XLA's sorted scatter is slow for batched WeatherNext 2 edges on GPU.
+        omit_hint = (
+            on_gpu
+            and isinstance(self, WeatherNext2)
+            and "use_sorted_scatter_hint"
+            in inspect.signature(deep_gnn.DeepGNN.__init__).parameters
+        )
         for constructor, block in (
             ("mesh_to_grid_model_ctor", settings.decoder_block),
             ("points_to_mesh_model_ctor", settings.encoder_block),
         ):
+            if omit_hint:
+                kwargs = network[constructor].keywords["deep_gnn_kwargs"]
+                kwargs["use_sorted_scatter_hint"] = False
             if block:
                 network[constructor] = use_blocked_points_mesh(
                     network[constructor], block, settings.sender_block
