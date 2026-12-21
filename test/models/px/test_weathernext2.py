@@ -1167,6 +1167,36 @@ def test_attention_follows_device_and_settings(small_config):
     assert model._fast_attention(on_gpu=True) is None  # upstream's attention
 
 
+@pytest.mark.parametrize(
+    "cls,on_gpu,supported,omit",
+    [
+        (WeatherNext2, True, True, True),
+        (WeatherNext2, True, False, False),
+        (WeatherNext2, False, True, False),
+        (WeatherNext2Cyclones, True, True, False),
+    ],
+)
+def test_fast_scatter_hint(cls, on_gpu, supported, omit, small_config, monkeypatch):
+    model = _bare(cls, fast=True)
+    config = fiddle_config_io.get_fiddle_config_by_name(
+        f"weathernext2/configs/{cls.MODEL_NAME}"
+    )
+    init = (
+        (lambda self, *, use_sorted_scatter_hint=True: None)
+        if supported
+        else object.__init__
+    )
+    monkeypatch.setattr(module.deep_gnn.DeepGNN, "__init__", init)
+    model._fast_configure(config, on_gpu)
+    network = config.predictor_kwargs["noisy_function_kwargs"]
+    for name in ("points_to_mesh_model_ctor", "mesh_to_grid_model_ctor"):
+        kwargs = network[name].keywords["deep_gnn_kwargs"]
+        if omit:
+            assert kwargs["use_sorted_scatter_hint"] is False
+        else:
+            assert "use_sorted_scatter_hint" not in kwargs
+
+
 def test_reduced_precision_is_checked():
     with pytest.raises(ValueError, match="requires fast=True"):
         _bare(reduced_precision=True)
