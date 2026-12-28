@@ -1952,6 +1952,12 @@ def test_two_rank_partition_by_variable_matches_stock(tmp_path) -> None:
                 partitioned.coords.to_dataset(), stock.coords.to_dataset()
             )
             xr.testing.assert_allclose(partitioned, stock, rtol=1e-5, atol=1e-6)
+            with xr.open_zarr(
+                tmp_path / shard / "packed" / name, consolidated=False
+            ) as packed:
+                xr.testing.assert_allclose(
+                    unpack_scores(packed).load(), stock, rtol=1e-5, atol=1e-6
+                )
             if store == "scores":
                 assert (partitioned["ensemble_variance__z850"].values > 0).all()
             if shard == "variable":
@@ -2051,14 +2057,15 @@ def _torchrun_variable_check(out: Path) -> int:
                         "_target_": "test.test_online.IndexSource",
                         "names": names,
                     }
-            for mode in ("stock", "partitioned"):
+            for mode in ("stock", "packed", "partitioned"):
                 cfg.output.path = str(out / shard / mode)
-                cfg.scoring.online.partition_by_variable = mode == "partitioned"
+                cfg.scoring.online.packed = mode == "packed"
+                cfg.scoring.online.partition_by_variable = mode != "stock"
                 run = run_online(cfg)
                 run.close()
-                assert isinstance(run.scorer, VariableScorer) == (mode == "partitioned")
+                assert isinstance(run.scorer, VariableScorer) == (mode != "stock")
                 assert ("partition_by_variable" in run.manifest_tags) == (
-                    mode == "partitioned"
+                    mode != "stock"
                 )
                 if isinstance(run.scorer, VariableScorer):
                     for child in run.scorer.scorers.values():
