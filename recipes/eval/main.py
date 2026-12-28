@@ -43,6 +43,7 @@ from loguru import logger
 from omegaconf import DictConfig
 from src.campaign import build_items, members_per_item, online_scoring
 from src.logs import (
+    all_agree,
     configure_logging,
     finalize_distributed,
     init_distributed,
@@ -176,9 +177,22 @@ def run(cfg: DictConfig, device: torch.device | str = "cpu") -> None:
     # ensemble group run one initial condition in lockstep.
     online_run = None
     scorer = sync = None
+    observations = None
     if online:
         from src.online import OnlineRun, parse_online_settings
 
+        if cfg.output.get("compact_stats"):
+            raise ValueError("Compact statistics outside the recipe after scoring.")
+        if cfg.scoring.online.get("observations") is not None:
+            from src.obs_online import (
+                ObservationScorer,
+                WithObservations,
+                clear_observation_scores,
+                finalize_observation_scores,
+                parse_observation_settings,
+            )
+
+            observations = parse_observation_settings(cfg)
         check_scored_labels(cfg, output_variables, stored)
         settings = parse_online_settings(cfg)
         online_run = OnlineRun.build(
@@ -223,7 +237,20 @@ def run(cfg: DictConfig, device: torch.device | str = "cpu") -> None:
         f"Running {len(items)} work items on {world_size} rank(s); streams "
         f"{sorted(variables)} -> {store_path(cfg) if output else 'no raw store'}"
     )
+    obs_scorer = None
     try:
+        if observations is not None:
+            if not resume and cfg.output.get("overwrite", False):
+                all_agree(lambda: clear_observation_scores(cfg), rank == 0)
+            obs_scorer = ObservationScorer(
+                cfg,
+                observations,
+                int(cfg.get("ensemble_size") or 1),
+                rank,
+                online_run.comm,
+                torch.device(device),
+            )
+            scorer = WithObservations(scorer, obs_scorer)
         Pipeline(
             runner,
             output=output,
@@ -236,10 +263,14 @@ def run(cfg: DictConfig, device: torch.device | str = "cpu") -> None:
             sync=sync,
         ).run(items)
     finally:
+        if obs_scorer is not None:
+            obs_scorer.close()
         if online_run is not None:
             online_run.close()
     if online_run is not None:
         online_run.finalize()
+    if observations is not None and rank == 0:
+        finalize_observation_scores(cfg)
 
 
 @hydra.main(version_base=None, config_path="cfg", config_name="default")

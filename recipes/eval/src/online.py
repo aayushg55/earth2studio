@@ -3931,6 +3931,12 @@ def order_items(
         partial = {i.time for i in items if i not in done_set} & {
             i.time for i in done_set
         }
+        if cfg.scoring.online.get("observations") is not None:
+            from .obs_online import filter_observation_completed
+
+            partial.update(
+                filter_observation_completed(list({i.time for i in done_set}), cfg)
+            )
         if partial:
             logger.warning(
                 f"Initial times {sorted(str(t) for t in partial)} are only partly "
