@@ -278,6 +278,7 @@ scoring:
     # ensemble_variance, crps, rank_reliability, bias, corr, and acc when
     # a climatology is configured).
     online:
+        observations: null       # fork-only observation scorer
         ensemble_group_size: null      # null -> G = ensemble_size / K
         members_per_rank: 1            # K members per item; every runner
                                        # but assimilation batches them.  See
