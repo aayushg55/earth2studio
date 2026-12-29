@@ -63,6 +63,7 @@ import re
 from collections.abc import Sequence
 from concurrent.futures import Future, ProcessPoolExecutor, ThreadPoolExecutor
 from dataclasses import dataclass
+from itertools import groupby
 from pathlib import Path
 from typing import Any
 
@@ -381,7 +382,7 @@ class ObservationScorer:
     settings : ObservationSettings
         Parsed ``scoring.online.observations`` block.
     ensemble_size : int
-        Ensemble size; above 1 the outputs carry a ``member`` column.
+        Ensemble scores carry a member ID; pairs have one column per local member.
     rank : int
         Global rank, for per-rank output file names.
     comm : GroupComm
@@ -522,6 +523,8 @@ class ObservationScorer:
         if self._settings.pairs:
             pairs = [p for _, p in results if p is not None and len(p)]
             if pairs:
+                if self._members:
+                    pairs = _compact_pairs(pairs)
                 _write(
                     pd.concat(pairs, ignore_index=True),
                     self._root
@@ -535,6 +538,28 @@ class ObservationScorer:
         if self._staging is not None:
             self._staging.shutdown()
         self._pool.shutdown()
+
+
+def _compact_pairs(pairs: list[pd.DataFrame]) -> list[pd.DataFrame]:
+    """Store each lead's ordered reports once per rank."""
+    parts = []
+    expected = None
+    for lead, frames in groupby(pairs, key=lambda p: p.lead.iat[0]):
+        members = {}
+        for frame in frames:
+            reports = frame.drop(columns=["member", "model"]).reset_index(drop=True)
+            if not members:
+                first = reports
+            name = f"m{frame.member.iat[0]:02d}"
+            if name in members or not first.equals(reports):
+                raise ValueError(f"+{lead}h: duplicate member or unmatched reports")
+            members[name] = frame.model.to_numpy()
+        if expected is None:
+            expected = set(members)
+        if members.keys() != expected:
+            raise ValueError(f"+{lead}h: inconsistent local members")
+        parts.append(first.assign(**members))
+    return parts
 
 
 def _write(frame: pd.DataFrame, path: Path) -> None:

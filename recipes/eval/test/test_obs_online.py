@@ -97,6 +97,21 @@ def synthetic_step(tmp_path):
     return settings, names, values, lat, lon, valid, obs
 
 
+def test_compact_pairs():
+    a = pd.DataFrame({"lead": 6, "member": 4, "obs": [1, 2], "model": [3, 4]})
+    b = a.assign(member=5, model=[5, 6])
+    first, second = obs_online._compact_pairs(
+        [a, b, a.assign(lead=12), b.assign(lead=12)]
+    )
+    expected = a[["lead", "obs"]].assign(m04=a.model, m05=b.model)
+    pd.testing.assert_frame_equal(first, expected)
+    pd.testing.assert_frame_equal(second, expected.assign(lead=12))
+    with pytest.raises(ValueError, match="unmatched reports"):
+        obs_online._compact_pairs([a, b.iloc[::-1]])
+    with pytest.raises(ValueError, match="inconsistent local members"):
+        obs_online._compact_pairs([a, b, a.assign(lead=12)])
+
+
 def test_sampling_and_scores_on_a_synthetic_field(tmp_path):
     settings, names, values, lat, lon, valid, obs = synthetic_step(tmp_path)
     obs_online._init_worker(settings)
