@@ -30,6 +30,7 @@ import subprocess
 import sys
 from collections.abc import Iterable, Iterator, Mapping
 from pathlib import Path
+from threading import Event
 
 import numpy as np
 import pandas as pd
@@ -38,7 +39,14 @@ import torch
 import torch.distributed as dist
 import xarray as xr
 from loguru import logger
-from test_runner import _model, _Ones, _stochastic_model, _WindSpeed, _Zeros
+from test_runner import (
+    _GlobalNoise,
+    _model,
+    _Ones,
+    _stochastic_model,
+    _WindSpeed,
+    _Zeros,
+)
 
 from earth2studio.grids import BilinearRegridder, LatLonGrid
 from earth2studio.io import KVBackend, ParquetBackend, ZarrBackend
@@ -152,6 +160,111 @@ def test_from_model_wraps_a_prognostic_runner() -> None:
     assert pipeline.runner.seed == 7
     pipeline.run(work_items([T0], H12))
     np.testing.assert_array_equal(store["v10m"][0, :, 1, 2], np.arange(3))
+
+
+@pytest.mark.parametrize(
+    "lookahead,prefetch", [(True, False), (False, True), (True, True)]
+)
+def test_overlap_preserves_seeds_and_batches(lookahead: bool, prefetch: bool) -> None:
+    items = work_items([T0, T1], H12, members=[3, 5, 8], member_batch=2)
+
+    def run(ahead: bool, fetch: bool) -> tuple:
+        model, source, store = _stochastic_model(), _Zeros(), KVBackend()
+        runner = PrognosticRunner(model, source, seed=17, perturbation=_GlobalNoise())
+        state = torch.random.get_rng_state()
+        with torch.inference_mode():
+            Pipeline(
+                runner,
+                output={"forecast": store},
+                device="cpu",
+                model_lookahead=ahead,
+                prefetch_ic=fetch,
+            ).run(items)
+        assert torch.equal(torch.random.get_rng_state(), state)
+        assert source.times == [item.time for item in items]
+        return model.seeds, store["u10m"]
+
+    seeds, values = run(False, False)
+    actual, output = run(lookahead, prefetch)
+    assert actual == seeds
+    np.testing.assert_array_equal(output, values)
+
+
+def test_overlap_advances_during_scoring() -> None:
+    fetched, advanced = Event(), Event()
+
+    class Source(_Zeros):
+        def __call__(self, time: np.ndarray, variable: np.ndarray) -> xr.DataArray:
+            if time[0] == T1:
+                fetched.set()
+            return super().__call__(time, variable)
+
+    class Wind(_WindSpeed):
+        def __call__(self, x: xr.DataArray) -> xr.DataArray:
+            if x.values.max() == 1:
+                advanced.set()
+            return super().__call__(x)
+
+    class Scorer(_Scorer):
+        def update(
+            self, item: WorkItem, stream: str, x: xr.DataArray | pd.DataFrame
+        ) -> None:
+            if len(self.calls) == 1:
+                assert fetched.wait(5)
+                assert advanced.wait(5)
+                assert source.times == [T0, T1]
+            super().update(item, stream, x)
+
+    source, scorer = Source(), Scorer()
+    Pipeline(
+        PrognosticRunner(_model(), source, diagnostics={"wind": Wind()}),
+        scorer=scorer,
+        device="cpu",
+        model_lookahead=True,
+        prefetch_ic=True,
+        sync=lambda item: None,
+    ).run(work_items([T0, T1, T2], H12))
+    assert scorer.calls[-1] == ("finish", T2)
+
+
+@pytest.mark.parametrize("failure", ["fetch", "model", "score"])
+def test_overlap_failure_and_resume(tmp_path: Path, failure: str) -> None:
+    class Source(_Zeros):
+        def __call__(self, time: np.ndarray, variable: np.ndarray) -> xr.DataArray:
+            if failure == "fetch" and time[0] == T1:
+                raise RuntimeError("fetch failed")
+            return super().__call__(time, variable)
+
+    class Wind(_WindSpeed):
+        def __call__(self, x: xr.DataArray) -> xr.DataArray:
+            if failure == "model" and x.values.max() == 1:
+                raise RuntimeError("model failed")
+            return super().__call__(x)
+
+    class Scorer(_Scorer):
+        def update(
+            self, item: WorkItem, stream: str, x: xr.DataArray | pd.DataFrame
+        ) -> None:
+            if failure == "score":
+                raise RuntimeError("score failed")
+
+    items = work_items([T0, T1, T2], H12)
+    source = Source()
+    pipeline = Pipeline(
+        PrognosticRunner(_model(), source, diagnostics={"wind": Wind()}),
+        scorer=Scorer(),
+        progress=ProgressStore(tmp_path / "progress"),
+        device="cpu",
+        model_lookahead=True,
+        prefetch_ic=True,
+    )
+    with pytest.raises(RuntimeError, match=f"{failure} failed"):
+        pipeline.run(items)
+    expected = [T1, T2] if failure == "fetch" else [T0, T1, T2]
+    source.times.clear()
+    failure = ""
+    pipeline.run(items)
+    assert source.times == expected
 
 
 def test_empty_items_do_nothing() -> None:

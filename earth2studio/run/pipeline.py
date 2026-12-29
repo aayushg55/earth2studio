@@ -29,7 +29,10 @@ import hashlib
 import json
 import os
 from collections import OrderedDict
-from collections.abc import Callable, Iterable, Mapping, Sequence, Sized
+from collections.abc import Callable, Generator, Iterable, Mapping, Sequence, Sized
+from concurrent.futures import Future, ThreadPoolExecutor
+from contextlib import ExitStack, closing
+from contextvars import copy_context
 from typing import TYPE_CHECKING, Any, Protocol, TypeVar
 
 import numpy as np
@@ -106,6 +109,76 @@ class Scorer(Protocol):
         ...
 
 
+class _Worker:
+    """Run serial tasks on one thread and one shared Torch/CuPy stream."""
+
+    def __init__(self, stack: ExitStack, device: torch.device) -> None:
+        self.pool = stack.enter_context(ThreadPoolExecutor(max_workers=1))
+        self.context = copy_context()
+        self.device = device
+        self.stream: torch.cuda.Stream | None = None
+
+    def submit(self, fn: Callable[[], T]) -> Future[T]:
+        if self.device.type == "cuda" and self.stream is None:
+            self.stream = torch.cuda.Stream(device=self.device)
+            self.stream.wait_stream(torch.cuda.current_stream(self.device))
+        inference = torch.is_inference_mode_enabled()
+        grad = torch.is_grad_enabled()
+
+        def run() -> T:
+            with torch.inference_mode(inference), torch.set_grad_enabled(grad):
+                if self.stream is None:
+                    return fn()
+                import cupy as cp
+
+                with (
+                    torch.cuda.device(self.device),
+                    torch.cuda.stream(self.stream),
+                    cp.cuda.ExternalStream(self.stream.cuda_stream),
+                ):
+                    try:
+                        return fn()
+                    finally:
+                        self.stream.synchronize()
+
+        return self.pool.submit(self.context.run, run)
+
+    def wait_for_consumer(self) -> None:
+        """Keep worker allocations alive until both consumer streams finish."""
+        if self.stream is None:
+            return
+        import cupy as cp
+
+        consumer = torch.cuda.current_stream(self.device)
+        consumer.synchronize()
+        with torch.cuda.device(self.device):
+            cupy_stream = cp.cuda.get_current_stream()
+            if cupy_stream.ptr != consumer.cuda_stream:
+                cupy_stream.synchronize()
+
+    def ahead(
+        self, steps: Generator[Mapping[str, xr.DataArray], None, None]
+    ) -> Generator[Mapping[str, xr.DataArray], None, None]:
+        def advance() -> Mapping[str, xr.DataArray] | None:
+            step = next(steps, None)
+            if step is None:
+                return None
+            # A model may reuse its output buffers on the next step.
+            return {name: field.copy(deep=True) for name, field in step.items()}
+
+        pending = self.submit(advance)
+        try:
+            while (step := pending.result()) is not None:
+                pending = self.submit(advance)
+                try:
+                    yield step
+                finally:
+                    self.wait_for_consumer()
+        finally:
+            # Queue cleanup behind any in-flight advance, including on scorer failure.
+            self.submit(steps.close).result()
+
+
 class Pipeline:
     """Run work items through a runner on every rank, writing one store per stream.
 
@@ -155,6 +228,12 @@ class Pipeline:
         calls ``sync`` with that item, or ``None`` once it has none left. It may
         run collectives over all ranks, such as reducing a scorer's
         accumulators. Items are marked done only after their round's ``sync``.
+    model_lookahead : bool, optional
+        Advance one prognostic step while consuming the previous step. Model
+        and scorer must use independent random streams and state.
+    prefetch_ic : bool, optional
+        Fetch the next local item's unperturbed initial condition in a worker.
+        Requires an independent, deterministic source and a fixed item sequence.
 
     Raises
     ------
@@ -180,9 +259,18 @@ class Pipeline:
         progress: ProgressStore | None = None,
         device: torch.device | str = "auto",
         sync: Callable[[WorkItem | None], None] | None = None,
+        model_lookahead: bool = False,
+        prefetch_ic: bool = False,
     ) -> None:
         if output is None and scorer is None:
             raise ValueError("Pipeline needs an output mapping, a scorer, or both")
+        if (model_lookahead or prefetch_ic) and not isinstance(runner, PrognosticRunner):
+            raise ValueError("Forecast overlap requires a PrognosticRunner")
+        self.model_lookahead = model_lookahead
+        self.prefetch_ic = prefetch_ic
+        self._model_worker: _Worker | None = None
+        self._ic_worker: _Worker | None = None
+        self._initial: Future[xr.DataArray] | None = None
         self.runner = runner
         self.output = None if output is None else dict(output)
         self.scorer = scorer
@@ -302,17 +390,24 @@ class Pipeline:
         mine = distribute_work(remaining, rank, world_size)
         error: Exception | None = None
         try:
-            if self.sync is None:
-                self.run_items(mine)
-            else:
-                # Ranks with fewer items idle through the last round.
-                rounds = -(-len(remaining) // world_size)
-                for index in range(rounds):
-                    self._run_round(rank, index, mine)
+            with ExitStack() as stack:
+                if self.model_lookahead:
+                    self._model_worker = _Worker(stack, self.device)
+                if self.prefetch_ic:
+                    self._ic_worker = _Worker(stack, self.device)
+                if self.sync is None:
+                    self.run_items(mine)
+                else:
+                    # Ranks with fewer items idle through the last round.
+                    rounds = -(-len(remaining) // world_size)
+                    for index in range(rounds):
+                        self._run_round(rank, index, mine)
         except Exception as err:
             logger.error(f"Rank {rank}: work item failed: {err}")
             error = err
         finally:
+            self._model_worker = self._ic_worker = None
+            self._initial = None
             # Close failures count as this rank's failure, so they reach the
             # collective below instead of leaving the other ranks waiting.
             close_error = outputs.close()
@@ -358,11 +453,18 @@ class Pipeline:
         rank, _ = rank_info()
         total = len(items) if isinstance(items, Sized) else None
         for index, item in enumerate(items):
-            self._run_item(item)
+            following = None
+            if (
+                self.prefetch_ic
+                and isinstance(items, Sequence)
+                and index + 1 < len(items)
+            ):
+                following = items[index + 1]
+            self._run_item(item, following)
             self._mark_done(item)
             _log_finished(rank, index, item, total)
 
-    def _run_item(self, item: WorkItem) -> None:
+    def _run_item(self, item: WorkItem, following: WorkItem | None) -> None:
         outputs = self._outputs
         assert outputs is not None  # noqa: S101 - set by run()
         if self.scorer is not None:
@@ -377,18 +479,49 @@ class Pipeline:
             self.reduction[stream].begin_item(
                 self._reduced[stream], item.final_lead_time
             )
-        for step in self.runner.run_item(item):
-            for stream, x in step.items():
-                if stream in self._frames:
-                    self._emit_frame(item, stream, x)
-                else:
-                    self._emit(item, stream, x)
+        with closing(self._steps(item, following)) as steps:
+            for step in steps:
+                for stream, x in step.items():
+                    if stream in self._frames:
+                        self._emit_frame(item, stream, x)
+                    else:
+                        self._emit(item, stream, x)
         for stream in self._reducing:
             self.reduction[stream].finish_item()
         self._reducing = set()
         outputs.flush()
         if self.scorer is not None:
             self.scorer.finish_item(item)
+
+    def _steps(
+        self, item: WorkItem, following: WorkItem | None
+    ) -> Generator[Mapping[str, Any], None, None]:
+        runner = self.runner
+        if not isinstance(runner, PrognosticRunner):
+            yield from runner.run_item(item)
+            return
+        if self._ic_worker is not None:
+
+            def fetch(target: WorkItem) -> xr.DataArray:
+                return runner._fetch_initial(target).copy(deep=True)
+
+            if self._initial is None:
+                self._initial = self._ic_worker.submit(lambda: fetch(item))
+            initial = self._initial.result()
+            self._initial = None
+            if following is not None:
+                self._initial = self._ic_worker.submit(lambda: fetch(following))
+            steps = runner.run_item(item, initial=initial)
+        else:
+            steps = runner.run_item(item)
+        if self._model_worker is None:
+            try:
+                yield from steps
+            finally:
+                if self._ic_worker is not None:
+                    self._ic_worker.wait_for_consumer()
+        else:
+            yield from self._model_worker.ahead(steps)
 
     def _run_round(self, rank: int, index: int, mine: list[WorkItem]) -> None:
         """Run this rank's item of one round, then join every rank in ``sync``.
@@ -402,7 +535,8 @@ class Pipeline:
         assert sync is not None  # noqa: S101 - only called with a sync hook
         item = mine[index] if index < len(mine) else None
         if item is not None:
-            _all_agree(lambda: self._run_item(item))
+            following = mine[index + 1] if index + 1 < len(mine) else None
+            _all_agree(lambda: self._run_item(item, following))
         else:
             _all_agree(lambda: None)
 
