@@ -33,6 +33,7 @@ from collections.abc import Callable, Generator, Iterable, Mapping, Sequence, Si
 from concurrent.futures import Future, ThreadPoolExecutor
 from contextlib import ExitStack, closing
 from contextvars import copy_context
+from dataclasses import dataclass
 from typing import TYPE_CHECKING, Any, Protocol, TypeVar
 
 import numpy as np
@@ -71,6 +72,13 @@ T = TypeVar("T")
 
 MANIFEST_VERSION = 2
 """Version of the progress manifest :class:`Pipeline` writes."""
+
+
+@dataclass(frozen=True)
+class DeferredSync:
+    """Join the previous round's writes after the next rollout, before its finish."""
+
+    flush: Callable[[], None]
 
 
 class Scorer(Protocol):
@@ -222,12 +230,13 @@ class Pipeline:
     device : torch.device | str, optional
         Device the runner runs on. ``"auto"`` picks ``cuda:{LOCAL_RANK}`` when
         CUDA is available, otherwise CPU, by default "auto"
-    sync : Callable[[WorkItem | None], None] | None, optional
+    sync : Callable[[WorkItem | None], None] | DeferredSync | None, optional
         Per-round hook every rank joins, by default None. When set, ranks run
         their items in lockstep rounds: each runs one item, then every rank
         calls ``sync`` with that item, or ``None`` once it has none left. It may
         run collectives over all ranks, such as reducing a scorer's
         accumulators. Items are marked done only after their round's ``sync``.
+        ``DeferredSync`` delays completion by one rollout and drains the last round.
     model_lookahead : bool, optional
         Advance one prognostic step while consuming the previous step. Model
         and scorer must use independent random streams and state.
@@ -258,7 +267,7 @@ class Pipeline:
         regridder: Mapping[str, Regridder] | None = None,
         progress: ProgressStore | None = None,
         device: torch.device | str = "auto",
-        sync: Callable[[WorkItem | None], None] | None = None,
+        sync: Callable[[WorkItem | None], None] | DeferredSync | None = None,
         model_lookahead: bool = False,
         prefetch_ic: bool = False,
     ) -> None:
@@ -402,6 +411,8 @@ class Pipeline:
                     rounds = -(-len(remaining) // world_size)
                     for index in range(rounds):
                         self._run_round(rank, index, mine)
+                    if rounds and isinstance(self.sync, DeferredSync):
+                        self._complete_round(rank, rounds - 1, mine)
         except Exception as err:
             logger.error(f"Rank {rank}: work item failed: {err}")
             error = err
@@ -465,6 +476,11 @@ class Pipeline:
             _log_finished(rank, index, item, total)
 
     def _run_item(self, item: WorkItem, following: WorkItem | None) -> None:
+        self._rollout(item, following)
+        if self.scorer is not None:
+            self.scorer.finish_item(item)
+
+    def _rollout(self, item: WorkItem, following: WorkItem | None) -> None:
         outputs = self._outputs
         assert outputs is not None  # noqa: S101 - set by run()
         if self.scorer is not None:
@@ -490,8 +506,6 @@ class Pipeline:
             self.reduction[stream].finish_item()
         self._reducing = set()
         outputs.flush()
-        if self.scorer is not None:
-            self.scorer.finish_item(item)
 
     def _steps(
         self, item: WorkItem, following: WorkItem | None
@@ -531,16 +545,34 @@ class Pipeline:
         Items are marked done only once ``sync`` succeeded on every rank, since
         one rank's ``sync`` may fail after another's returned.
         """
+        item = mine[index] if index < len(mine) else None
+        following = mine[index + 1] if index + 1 < len(mine) else None
+        if isinstance(self.sync, DeferredSync):
+            _all_agree(
+                lambda: self._rollout(item, following) if item is not None else None
+            )
+            if index:
+                self._complete_round(rank, index - 1, mine)
+            scorer = self.scorer
+            _all_agree(
+                lambda: (
+                    scorer.finish_item(item)
+                    if scorer is not None and item is not None
+                    else None
+                )
+            )
+            return
+        _all_agree(lambda: self._run_item(item, following) if item is not None else None)
+        self._complete_round(rank, index, mine)
+
+    def _complete_round(self, rank: int, index: int, mine: list[WorkItem]) -> None:
         sync = self.sync
         assert sync is not None  # noqa: S101 - only called with a sync hook
         item = mine[index] if index < len(mine) else None
-        if item is not None:
-            following = mine[index + 1] if index + 1 < len(mine) else None
-            _all_agree(lambda: self._run_item(item, following))
+        if isinstance(sync, DeferredSync):
+            _all_agree(sync.flush)
         else:
-            _all_agree(lambda: None)
-
-        _all_agree(lambda: sync(item))
+            _all_agree(lambda: sync(item))
         if item is not None:
             _all_agree(lambda: self._mark_done(item))
             _log_finished(rank, index, item, len(mine))

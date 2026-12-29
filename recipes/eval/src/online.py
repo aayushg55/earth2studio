@@ -69,7 +69,7 @@ import zlib
 from collections import OrderedDict
 from collections.abc import Callable, Collection, Iterator, Mapping, Sequence
 from concurrent.futures import Future, ThreadPoolExecutor, wait
-from contextlib import contextmanager
+from contextlib import ExitStack, contextmanager
 from dataclasses import dataclass
 from datetime import timedelta
 from pathlib import Path
@@ -87,6 +87,7 @@ from earth2studio.grids import Regridder, infer_grid, same_geometry
 from earth2studio.grids.base import GridDefinition
 from earth2studio.io import ZarrBackend
 from earth2studio.run import ProgressStore, WorkItem
+from earth2studio.run.pipeline import DeferredSync
 from earth2studio.run.work import MANIFEST_NAME, broadcast, rank_info
 from earth2studio.utils.coords import CoordSystem, coord_array
 from earth2studio.utils.cupy import from_torch
@@ -173,6 +174,8 @@ class OnlineSettings:
     stats_write_workers : int
         Threads writing each initial condition's statistics slab, one small
         chunk per array; ``1`` writes them one after another on the root.
+    defer_stats_writes : bool
+        Overlap one IC's statistics writes with the next rollout.
     scores_store : str | None
         Where :func:`finalize_stats` writes.  ``None`` falls back to
         ``scoring.output.store_name``.
@@ -238,6 +241,7 @@ class OnlineSettings:
     members_per_rank: int
     stats_store: str
     stats_write_workers: int
+    defer_stats_writes: bool
     scores_store: str | None
     moment_comm_dtype: torch.dtype
     climatology: Any
@@ -387,6 +391,7 @@ def parse_online_settings(cfg: DictConfig) -> OnlineSettings:
         stats_store=str(block.get("stats_store", "stats.zarr")),
         packed=bool(block.get("packed", False)),
         stats_write_workers=stats_write_workers,
+        defer_stats_writes=bool(block.get("defer_stats_writes", False)),
         scores_store=(
             None
             if block.get("scores_store", None) is None
@@ -3206,7 +3211,8 @@ class OnlineScorer:
 
     def _publish(self, item: WorkItem) -> None:
         self._write_slab(item.time)
-        self._store.flush()
+        if not self._settings.defer_stats_writes:
+            self._store.flush()
 
     # -- internals -----------------------------------------------------------
 
@@ -4029,8 +4035,8 @@ class OnlineRun:
         The campaign's items, ordered for lockstep ensemble groups.
     scorer : OnlineScorer | MultiRefScorer
         The pipeline scorer.
-    sync : Callable[[WorkItem | None], None]
-        Per-round hook every rank joins (a no-op).
+    sync : Callable[[WorkItem | None], None] | DeferredSync
+        Per-round completion hook every rank joins.
     comm : GroupComm
         This rank's ensemble group collectives.
     stores : dict[str | None, ZarrBackend]
@@ -4046,7 +4052,7 @@ class OnlineRun:
     settings: OnlineSettings
     items: list[WorkItem]
     scorer: OnlineScorer | MultiRefScorer
-    sync: Callable[[WorkItem | None], None]
+    sync: Callable[[WorkItem | None], None] | DeferredSync
     comm: GroupComm
     stores: dict[str | None, ZarrBackend]
     manifest_tags: dict[str, Any]
@@ -4289,25 +4295,33 @@ class OnlineRun:
             f"{len(lead_times)} lead times, {len(times)} initial conditions, "
             f"{len(sources)} reference(s) -> {store_names}"
         )
+
+        def flush_stats() -> None:
+            with ExitStack() as stack:
+                for store in stores.values():
+                    stack.callback(store.flush)
+
         return cls(
             cfg=cfg,
             settings=settings,
             items=list(ordered),
             scorer=scorer,
-            sync=_no_sync,
+            sync=DeferredSync(flush_stats) if settings.defer_stats_writes else _no_sync,
             comm=comm,
             stores=stores,
             manifest_tags=manifest_tags,
         )
 
     def close(self) -> None:
-        """Stop background verification reads; call it whether or not the run failed."""
-        self.scorer.close()
+        """Drain statistics writes and stop background reads even on failure."""
+        with ExitStack() as stack:
+            for store in self.stores.values():
+                stack.callback(store.close)
+            self.scorer.close()
 
     def finalize(self) -> None:
         """Close the statistics stores and, on rank 0, derive the scores stores."""
-        for store in self.stores.values():
-            store.close()
+        self.close()
         rank, _ = rank_info()
         if rank == 0:
             finalize_online_stats(self.cfg)

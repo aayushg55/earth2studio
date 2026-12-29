@@ -380,6 +380,7 @@ class TestSettings:
         assert not settings.partition_by_variable
         assert settings.stats_store == "stats.zarr"
         assert settings.stats_write_workers == 16
+        assert not settings.defer_stats_writes
         assert settings.scores_store is None
         assert settings.pairwise_comm_dtype is torch.bfloat16
         assert settings.crps_kernel == "auto"
@@ -1601,7 +1602,7 @@ def run_online(cfg: DictConfig) -> OnlineRun:
     resume = bool(cfg.get("resume", False))
     tags = {**progress_tags(cfg, online=True), **run.manifest_tags}
     progress = ProgressStore(progress_path(cfg), tags=tags, overwrite=not resume)
-    Pipeline(
+    pipeline = Pipeline(
         runner,
         output=None,
         scorer=run.scorer,
@@ -1610,12 +1611,56 @@ def run_online(cfg: DictConfig) -> OnlineRun:
         progress=progress,
         device="cpu",
         sync=run.sync,
-    ).run(run.items)
+    )
+    try:
+        pipeline.run(run.items)
+    finally:
+        run.close()
     run.finalize()
     return run
 
 
 class TestEndToEnd:
+    def test_deferred_stats_completion(self, tmp_path, monkeypatch) -> None:
+        cfg = _online_cfg(
+            tmp_path,
+            2,
+            ["scoring.online.packed=true", "scoring.online.defer_stats_writes=true"],
+        )
+        release = threading.Event()
+        write = _ParallelZarrBackend._store
+        update = OnlineScorer.update
+        mark = ProgressStore.mark_done
+        completed = []
+        written = []
+
+        def gated_write(store, name, selection, data):
+            if name == "w_sum":
+                if selection[0].start == 0:
+                    assert release.wait(10)
+                else:
+                    assert completed == [T0]
+            write(store, name, selection, data)
+            if name == "w_sum":
+                written.append(selection[0].start)
+
+        def score(scorer, item, stream, x):
+            if item.time == T1:
+                assert not completed
+                release.set()
+            update(scorer, item, stream, x)
+
+        def record(progress, item):
+            assert len(written) == len(completed) + 1
+            mark(progress, item)
+            completed.append(item.time)
+
+        monkeypatch.setattr(_ParallelZarrBackend, "_store", gated_write)
+        monkeypatch.setattr(OnlineScorer, "update", score)
+        monkeypatch.setattr(ProgressStore, "mark_done", record)
+        run_online(cfg)
+        assert completed == [T0, T1]
+
     @pytest.mark.parametrize("members", [1, 2])
     def test_packed_matches_per_variable(self, tmp_path, members) -> None:
         extra = [
@@ -1650,19 +1695,31 @@ class TestEndToEnd:
             load_scores(base).load(), load_scores(packed).load()
         )
 
-    def test_packed_resume_after_partial_write(self, tmp_path, monkeypatch) -> None:
+    @pytest.mark.parametrize("defer, failed", [(False, 1), (True, 0), (True, 1)])
+    def test_packed_resume_after_partial_write(
+        self, tmp_path, monkeypatch, defer, failed
+    ) -> None:
         cfg = _online_cfg(tmp_path, 2, ["scoring.online.packed=true"])
+        cfg.scoring.online.defer_stats_writes = defer
         write = _ParallelZarrBackend._store
+        mark = ProgressStore.mark_done
+        completed = []
+
+        def record(progress, item):
+            mark(progress, item)
+            completed.append(item.time)
 
         def interrupt(store, name, selection, data):
-            if name == "w_sum" and selection[0].start == 1:
+            if name == "w_sum" and selection[0].start == failed:
                 raise OSError("interrupted slab")
             write(store, name, selection, data)
 
         with monkeypatch.context() as patch:
             patch.setattr(_ParallelZarrBackend, "_store", interrupt)
+            patch.setattr(ProgressStore, "mark_done", record)
             with pytest.raises((OSError, RuntimeError), match="interrupted slab"):
                 run_online(cfg)
+        assert completed == [T0, T1][:failed]
         with open_dict(cfg):
             cfg.resume = True
         cfg.scoring.online.packed = False
@@ -2060,6 +2117,7 @@ def _torchrun_variable_check(out: Path) -> int:
             for mode in ("stock", "packed", "partitioned"):
                 cfg.output.path = str(out / shard / mode)
                 cfg.scoring.online.packed = mode == "packed"
+                cfg.scoring.online.defer_stats_writes = mode == "packed"
                 cfg.scoring.online.partition_by_variable = mode != "stock"
                 run = run_online(cfg)
                 run.close()
@@ -2098,6 +2156,21 @@ def _torchrun_variable_check(out: Path) -> int:
             run.close()
             assert isinstance(run.scorer, OnlineScorer), case
             assert "partition_by_variable" not in run.manifest_tags
+
+        cfg = _online_cfg(
+            out / "write_failure",
+            1,
+            enabled + ["scoring.online.defer_stats_writes=true"],
+        )
+
+        def fail_write(*args):
+            raise OSError("statistics write failed")
+
+        with pytest.MonkeyPatch.context() as patch:
+            patch.setattr(_ParallelZarrBackend, "_store", fail_write)
+            expected = "statistics write failed" if rank == 0 else "Another rank failed"
+            with pytest.raises((OSError, RuntimeError), match=expected):
+                run_online(cfg)
 
         cfg = _online_cfg(out / "failure", 1, enabled)
         with open_dict(cfg):
