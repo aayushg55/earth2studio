@@ -97,19 +97,47 @@ def synthetic_step(tmp_path):
     return settings, names, values, lat, lon, valid, obs
 
 
-def test_compact_pairs():
-    a = pd.DataFrame({"lead": 6, "member": 4, "obs": [1, 2], "model": [3, 4]})
-    b = a.assign(member=5, model=[5, 6])
-    first, second = obs_online._compact_pairs(
-        [a, b, a.assign(lead=12), b.assign(lead=12)]
-    )
-    expected = a[["lead", "obs"]].assign(m04=a.model, m05=b.model)
-    pd.testing.assert_frame_equal(first, expected)
-    pd.testing.assert_frame_equal(second, expected.assign(lead=12))
-    with pytest.raises(ValueError, match="unmatched reports"):
-        obs_online._compact_pairs([a, b.iloc[::-1]])
-    with pytest.raises(ValueError, match="inconsistent local members"):
-        obs_online._compact_pairs([a, b, a.assign(lead=12)])
+@pytest.mark.parametrize("size", [1, 2])
+def test_publish_pairs(tmp_path, monkeypatch, size):
+    from concurrent.futures import ThreadPoolExecutor
+
+    from src.online import GroupComm, group_for_rank
+
+    settings = ObservationSettings(cache=str(tmp_path), pairs=True, system="arm")
+    cfg = OmegaConf.create({"output": {"path": str(tmp_path)}})
+    comm = GroupComm(group_for_rank(0, 1, 1, size), device="cpu")
+    item = obs_online.WorkItem(np.datetime64("2026-01-01"), np.timedelta64(6, "h"))
+    a = pd.DataFrame({"lead": 6, "obs": [1, 2], "model": [3, 4]})
+    b = a.assign(member=1, model=[5, 6])
+    frames = [a] if size == 1 else [a.assign(member=0), b]
+    root = obs_online.store_root(cfg, settings)
+    done = obs_online._done_dir(root, settings) / "20260101T000000.done"
+    with ThreadPoolExecutor(1) as pool:
+        monkeypatch.setattr(obs_online, "_spawn_pool", lambda settings, n: pool)
+        scorer = obs_online.ObservationScorer(
+            cfg, settings, size, 0, comm, torch.device("cpu")
+        )
+
+        def publish():
+            scorer.begin_item(item)
+            scorer._pending = [pool.submit(lambda p: (p, p), frame) for frame in frames]
+            scorer.finish_item(item)
+
+        publish()
+        assert done.is_file()
+        pairs = pd.read_parquet(next(root.glob("pairs/all/arm/*.parquet")))
+        expected = (
+            a if size == 1 else a[["lead", "obs"]].assign(m00=a.model, m01=b.model)
+        )
+        pd.testing.assert_frame_equal(pairs, expected)
+        if size == 2:
+            frames[1] = b.iloc[::-1]
+            with pytest.raises(ValueError, match="unmatched reports"):
+                publish()
+            assert not done.exists()
+            frames[:] = [a.assign(member=0), b, a.assign(member=0, lead=12)]
+            with pytest.raises(ValueError, match="inconsistent local members"):
+                publish()
 
 
 def test_sampling_and_scores_on_a_synthetic_field(tmp_path):
