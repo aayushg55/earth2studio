@@ -59,9 +59,8 @@ from __future__ import annotations
 
 import os
 import re
-from collections.abc import Iterator, Sequence
+from collections.abc import Sequence
 from concurrent.futures import Future, ProcessPoolExecutor
-from contextlib import contextmanager
 from dataclasses import dataclass
 from pathlib import Path
 from typing import Any
@@ -465,21 +464,10 @@ class ObservationScorer:
                     )
                 )
 
-    @contextmanager
-    def _checked(self, phase: str) -> Iterator[None]:
-        """Propagate write failures before the next ensemble collective."""
-        try:
-            yield
-        except Exception:
-            self._comm.all_agree(0, self._device)
-            raise
-        if not self._comm.all_agree(1, self._device):
-            raise RuntimeError(f"Another rank failed during {phase}.")
-
     def finish_item(self, item: WorkItem) -> None:
-        with self._checked("observation writes"):
+        with self._comm.checked("observation writes"):
             self._write_item(item)
-        with self._checked("observation marker"):
+        with self._comm.checked("observation marker"):
             if self._comm.is_root:
                 marker = _done_dir(self._root, self._settings) / _online_marker_name(
                     np.datetime64(item.time)
