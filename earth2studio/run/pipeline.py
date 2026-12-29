@@ -273,7 +273,9 @@ class Pipeline:
     ) -> None:
         if output is None and scorer is None:
             raise ValueError("Pipeline needs an output mapping, a scorer, or both")
-        if (model_lookahead or prefetch_ic) and not isinstance(runner, PrognosticRunner):
+        if (model_lookahead or prefetch_ic) and not isinstance(
+            runner, PrognosticRunner
+        ):
             raise ValueError("Forecast overlap requires a PrognosticRunner")
         self.model_lookahead = model_lookahead
         self.prefetch_ic = prefetch_ic
@@ -562,7 +564,9 @@ class Pipeline:
                 )
             )
             return
-        _all_agree(lambda: self._run_item(item, following) if item is not None else None)
+        _all_agree(
+            lambda: self._run_item(item, following) if item is not None else None
+        )
         self._complete_round(rank, index, mine)
 
     def _complete_round(self, rank: int, index: int, mine: list[WorkItem]) -> None:

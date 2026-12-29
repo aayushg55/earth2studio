@@ -204,6 +204,8 @@ def test_pipeline_replays_only_missing_observation_markers(
     if device == "cuda:0" and not torch.cuda.is_available():
         pytest.skip("CUDA staging requires a GPU")
     cfg = _online_cfg(tmp_path, 2)
+    cfg.model_lookahead = cfg.prefetch_ic = True
+    cfg.scoring.online.packed = cfg.scoring.online.defer_stats_writes = True
     cfg.scoring.online.observations = {
         "cache": str(tmp_path),
         "system": "toy",

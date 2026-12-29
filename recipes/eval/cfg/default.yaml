@@ -73,6 +73,8 @@ require_predownload: true
 # Forecast settings
 # ---------------------------------------------------------------------------
 nsteps: 20             # number of model steps per forecast
+model_lookahead: false # advance the model while scoring the previous lead
+prefetch_ic: false     # read the next initial condition during rollout
 ensemble_size: 1       # 1 = deterministic; >1 = ensemble with perturbation
 random_seed: 42        # base seed for reproducible perturbations
 
