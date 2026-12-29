@@ -191,25 +191,35 @@ def test_resume_reruns_ics_without_observation_scores_and_overwrite_clears(tmp_p
     assert obs_online.filter_observation_completed(times, off) == []
 
 
-def test_pipeline_replays_only_missing_observation_markers(tmp_path, monkeypatch):
+@pytest.mark.parametrize("device", ["cpu", "cuda:0"])
+def test_pipeline_replays_only_missing_observation_markers(
+    tmp_path, monkeypatch, device
+):
     from concurrent.futures import ThreadPoolExecutor
 
     import main
 
     from test.test_online import _online_cfg
 
+    if device == "cuda:0" and not torch.cuda.is_available():
+        pytest.skip("CUDA staging requires a GPU")
     cfg = _online_cfg(tmp_path, 2)
-    cfg.scoring.online.observations = {"cache": str(tmp_path), "system": "toy"}
+    cfg.scoring.online.observations = {
+        "cache": str(tmp_path),
+        "system": "toy",
+        "stage_async": device == "cuda:0",
+    }
     calls = []
 
     def record(init, lead, member, names, values, lat, lon):
+        assert values.device.type == "cpu" and values.is_shared()
         calls.append((init, lead, member))
 
     monkeypatch.setattr(obs_online, "_score_step", record)
     monkeypatch.setattr(
         obs_online, "_spawn_pool", lambda settings, n: ThreadPoolExecutor(1)
     )
-    main.run(cfg)
+    main.run(cfg, device)
     assert len(set(calls)) == len(calls) == 12
     assert {member for _, _, member in calls} == {0, 1}
     first = min(init for init, _, _ in calls)
@@ -218,6 +228,6 @@ def test_pipeline_replays_only_missing_observation_markers(tmp_path, monkeypatch
     (done / obs_online._online_marker_name(first)).unlink()
     calls.clear()
     cfg.resume = True
-    main.run(cfg)
+    main.run(cfg, device)
     assert len(calls) == 6
     assert {init for init, _, _ in calls} == {first}

@@ -53,6 +53,7 @@ it off::
           system: null                          # null -> run_id
           store_dir: obs_scores
           workers: 2
+          stage_async: false                 # overlap one CUDA transfer with grid scoring
 """
 
 from __future__ import annotations
@@ -60,7 +61,7 @@ from __future__ import annotations
 import os
 import re
 from collections.abc import Sequence
-from concurrent.futures import Future, ProcessPoolExecutor
+from concurrent.futures import Future, ProcessPoolExecutor, ThreadPoolExecutor
 from dataclasses import dataclass
 from pathlib import Path
 from typing import Any
@@ -122,6 +123,7 @@ class ObservationSettings:
     system: str = "forecast"
     store_dir: str = "obs_scores"
     workers: int = 2
+    stage_async: bool = False
 
     @property
     def label(self) -> str:
@@ -328,7 +330,7 @@ def _score_step(
 
 
 def _gather_store(settings: ObservationSettings, root: str) -> str:
-    """Score tables under *root*/parts -> the scorer's store layout (worker side)."""
+    """Gather per-rank score tables into the scorer's Zarr layout."""
     from .obs_scoring import report
 
     parts = sorted((Path(root) / "parts" / settings.system).glob("*.parquet"))
@@ -386,7 +388,7 @@ class ObservationScorer:
         The ensemble group: its root clears an IC's earlier outputs and writes
         the IC's done marker once every rank of the group has written.
     device : torch.device
-        Device the group's collectives are staged on.
+        Device that produces forecast tensors.
     """
 
     def __init__(
@@ -403,7 +405,11 @@ class ObservationScorer:
         self._members = ensemble_size > 1
         self._rank = rank
         self._comm = comm
-        self._device = device
+        self._staging = None
+        self._staged: Future | None = None
+        if settings.stage_async and device.type == "cuda":
+            self._stream = torch.cuda.Stream(device=device)
+            self._staging = ThreadPoolExecutor(max_workers=1)
         self._pool = _spawn_pool(settings, settings.workers)
         self._item: WorkItem | None = None
         self._pending: list[Future] = []
@@ -419,6 +425,23 @@ class ObservationScorer:
         self._pending = []
 
     def update(self, x: torch.Tensor, coords: CoordSystem) -> None:
+        if self._staging is None:
+            self._submit(x, coords)
+            return
+        # Surface transfer failures on all ranks at finish_item.
+        if self._staged is not None and self._staged.exception() is not None:
+            return
+        ready = torch.cuda.current_stream(x.device).record_event()
+
+        @torch.no_grad()
+        def stage() -> None:
+            with torch.cuda.stream(self._stream):
+                self._stream.wait_event(ready)
+                self._submit(x, coords)
+
+        self._staged = self._staging.submit(stage)
+
+    def _submit(self, x: torch.Tensor, coords: CoordSystem) -> None:
         if self._item is None:
             raise RuntimeError("ObservationScorer.update called before begin_item.")
         dims = list(coords)
@@ -466,6 +489,9 @@ class ObservationScorer:
 
     def finish_item(self, item: WorkItem) -> None:
         with self._comm.checked("observation writes"):
+            if self._staged is not None:
+                self._staged.result()
+                self._staged = None
             self._write_item(item)
         with self._comm.checked("observation marker"):
             if self._comm.is_root:
@@ -506,6 +532,8 @@ class ObservationScorer:
                 )
 
     def close(self) -> None:
+        if self._staging is not None:
+            self._staging.shutdown()
         self._pool.shutdown()
 
 
@@ -549,8 +577,5 @@ def finalize_observation_scores(cfg: DictConfig) -> None:
     settings = parse_observation_settings(cfg)
     if settings is None:
         return
-    with _spawn_pool(settings, 1) as pool:
-        message = pool.submit(
-            _gather_store, settings, str(store_root(cfg, settings))
-        ).result()
+    message = _gather_store(settings, str(store_root(cfg, settings)))
     logger.info(f"Observation scores: {message}")
