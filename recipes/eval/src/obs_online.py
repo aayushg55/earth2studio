@@ -543,13 +543,20 @@ class ObservationScorer:
                     raise ValueError("Unexpected observation ensemble member order")
                 if len(self._pending) >= self._settings.workers:
                     self._pending[-self._settings.workers].exception()
+                values = x[k].index_select(1, index).float()
+                if values.is_cuda:
+                    # Each sampler owns its pinned storage until it releases the array.
+                    host = torch.empty_like(values, device="cpu", pin_memory=True)
+                    host.copy_(values, non_blocking=True)
+                    torch.cuda.current_stream(values.device).synchronize()
+                    values = host
                 self._pending.append(
                     self._pool.submit(
                         sample_reports,
                         self._settings,
                         pd.Timestamp(init + lead),
                         names,
-                        x[k].index_select(1, index).float().cpu().numpy(),
+                        values.cpu().numpy(),
                         lat,
                         lon,
                     )

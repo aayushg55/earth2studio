@@ -347,6 +347,29 @@ def test_deferred_archive_failure_and_resume(tmp_path, monkeypatch):
         assert len(list((root / directory).iterdir())) == 2
 
 
+def test_pair_schema_across_outage(tmp_path, monkeypatch):
+    from src.obs_scoring.archive import _publish
+
+    _install_protocol(monkeypatch)
+    settings = ObservationSettings(archive="/reports", pairs=True)
+    init = pd.Timestamp("2026-05-05")
+    samples = []
+    for lead in (0, 6):
+        valid = init + pd.Timedelta(hours=lead)
+        obs = _load_reports(settings.archive, valid, settings.references).iloc[:2]
+        if not lead:
+            obs = obs[obs.columns[::-1]]
+        samples.append((valid, obs, np.array([[3., 5.], [4., 6.]]) + lead))
+    _publish(settings, tmp_path, init, 0, 2, samples, "synthetic")
+    pairs = pd.read_parquet(next((tmp_path / "pairs").glob("*.parquet")))
+    np.testing.assert_array_equal(pairs.report_id, [1, 2, 1, 2])
+    np.testing.assert_array_equal(pairs.m00, [3, 4, 9, 10])
+    np.testing.assert_array_equal(pairs.m01, [5, 6, 11, 12])
+    samples[-1][1]["unexpected"] = 1
+    with pytest.raises(ValueError, match="columns changed"):
+        _publish(settings, tmp_path, init, 0, 2, samples, "synthetic")
+
+
 def test_archive_deterministic_pairs_before_filtering(tmp_path, monkeypatch):
     from concurrent.futures import Future
 
@@ -392,6 +415,53 @@ def test_archive_unsupported_only(tmp_path, monkeypatch):
     scores = xr.open_zarr(tmp_path / "scores.zarr")
     assert scores.reports_available.values.item() == 0
     assert "mse" not in scores
+
+
+@pytest.mark.skipif(not torch.cuda.is_available(), reason="CUDA staging")
+def test_archive_staging_owns_host_buffer(tmp_path, monkeypatch):
+    from threading import Event
+
+    from src.obs_scoring import archive
+    from src.online import GroupComm, group_for_rank
+
+    first, second = Event(), Event()
+
+    def delayed_sample(settings, valid, names, values, lat, lon):
+        assert torch.from_numpy(values).is_pinned()
+        if valid.hour == 0:
+            first.set()
+            assert second.wait(20)
+        else:
+            second.set()
+        np.testing.assert_array_equal(values, valid.hour + 1)
+
+    monkeypatch.setattr(archive, "sample_reports", delayed_sample)
+    device = torch.device("cuda:0")
+    settings = ObservationSettings(archive="/reports", stage_async=True, workers=2)
+    comm = GroupComm(group_for_rank(0, 1, 1, 1), None, device)
+    cfg = OmegaConf.create({"output": {"path": str(tmp_path)}})
+    scorer = obs_online.ObservationScorer(cfg, settings, 1, 0, comm, device)
+    item = obs_online.WorkItem(np.datetime64("2026-01-01"), np.timedelta64(6, "h"))
+    scorer.begin_item(item)
+    try:
+        with torch.cuda.stream(torch.cuda.Stream(device=device)):
+            for hour in (0, 6):
+                coords = dict(
+                    ensemble=np.array([0]),
+                    lead_time=np.array([hour], dtype="timedelta64[h]"),
+                    variable=np.array(["t2m"]),
+                    lat=np.array([90.0, -90.0]),
+                    lon=np.array([0.0, 180.0]),
+                )
+                x = torch.full((1, 1, 1, 2, 2), hour + 1.0, device=device)
+                scorer.update(x, coords)
+                scorer._staged.result(timeout=20)
+                assert first.wait(20)
+        for future in scorer._pending:
+            future.result(timeout=20)
+    finally:
+        second.set()
+        scorer.close()
 
 
 def _archive_rank(rank, tmp_path):
