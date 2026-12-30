@@ -3243,6 +3243,75 @@ class OnlineScorer:
             w_flat=self._w_flat,
         )
 
+    def _supports_fused_grid(self, f: torch.Tensor, y: torch.Tensor) -> bool:
+        """Check the local statistics and tensor contract before CUDA dispatch."""
+        settings = self._settings
+        return (
+            self._comm.group.group_size == 1
+            and not self._comm.active
+            and self._ensemble_size == 16
+            and self._spatial_dims == ("lat", "lon")
+            and self._nan_policy == "propagate"
+            and not self._valid_ranges
+            and not self._n_regions
+            and self._climatology is None
+            and settings.moment_comm_dtype == torch.float64
+            and settings.pairwise_comm_dtype == torch.bfloat16
+            and settings.pairwise_variables is None
+            and crps_kernel_for(settings.crps_kernel, 16) == "sorted"
+            and tuple(map(type, self._statistics))
+            == (
+                WeightSum,
+                EnsembleMeanSquaredError,
+                MemberSquaredError,
+                EnsembleSpread,
+                RankHistogram,
+                AnomalyMoments,
+                FairCRPS,
+            )
+            and f.ndim == 4
+            and f.shape[0] == 16
+            and f.shape[1:] == y.shape
+            and f.shape[1] <= 65535
+            # Both the member and partial-buffer offsets use signed int32.
+            and 0 < f.numel() < 2**31
+            and 44 * y.shape[0] * y.shape[1] * ((y.shape[2] + 127) // 128) < 2**31
+            and f.dtype == y.dtype == torch.float32
+            and self._weights.shape == (f.shape[2], 1)
+            and self._weights.dtype == torch.float64
+            and f.device == y.device == self._weights.device
+            and all(
+                t.is_contiguous() and not t.requires_grad and not t.is_neg()
+                for t in (f, y, self._weights)
+            )
+        )
+
+    def _try_fused_grid(
+        self, f: torch.Tensor, y: torch.Tensor, lead_index: int, var_index: list[int]
+    ) -> bool:
+        """Write a complete step only when the optional CUDA kernel applies."""
+        if not f.is_cuda or not self._supports_fused_grid(f, y):
+            return False
+        if torch.version.hip or torch.cuda.get_device_capability(f.device)[0] < 8:
+            return False
+        try:
+            from triton.language import histogram, sort  # noqa: F401
+
+            from ._fused_grid import score_grid
+        except ImportError:
+            return False
+
+        crps = self._statistics[-1]
+        # Drain a preceding generic step before overwriting any of its columns.
+        if isinstance(crps, FairCRPS) and crps._exchange._pending is not None:
+            crps.flush(self._flush_context())
+        values = score_grid(f, y, self._weights)
+        columns = torch.tensor(var_index, device=f.device)
+        for stat in self._statistics:
+            for name, buf in stat.state().items():
+                buf[..., lead_index, columns] = values[name]
+        return True
+
     def _step(
         self,
         f_local: torch.Tensor,
@@ -3289,6 +3358,8 @@ class OnlineScorer:
                 f"{tuple(y.shape)} disagree at {valid_time}; verification must be on "
                 "the same grid as the (regridded) output."
             )
+        if self._try_fused_grid(f_local, y, lead_index, var_index):
+            return
         # Non-finite in any member's forecast or in the verification (the
         # cache zero-filled the latter under zero_fill); captured before the
         # policy replaces anything.

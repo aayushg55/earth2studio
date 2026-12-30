@@ -366,6 +366,117 @@ def _finalize(cfg: DictConfig) -> xr.Dataset:
     return xr.open_zarr(finalize_stats(cfg), consolidated=True)
 
 
+def _grid_scorer(settings, truth, **kwargs):
+    cache = SimpleNamespace(
+        get=lambda time: truth, discard_pending=lambda: None, prefetch_depth=0
+    )
+    return OnlineScorer(
+        settings=settings,
+        comm=_single_comm(16),
+        verification=cache,
+        climatology=None,
+        variables=VARIABLES,
+        lead_times=LEADS,
+        spatial_dims=("lat", "lon"),
+        weights=torch.tensor([[0.25], [1.0], [0.375]], dtype=torch.float64),
+        store=None,
+        device=truth.device,
+        **kwargs,
+    )
+
+
+def test_fused_grid_cpu_fallback(tmp_path):
+    _, settings = _settings(tmp_path)
+    y = torch.zeros(2, 3, 5)
+    f = torch.ones(16, *y.shape)
+    scorer = _grid_scorer(settings, y)
+    assert scorer._supports_fused_grid(f, y)
+    assert not scorer._try_fused_grid(f, y, 0, [0, 1])
+    assert not scorer._supports_fused_grid(f[:8], y)
+    assert not scorer._supports_fused_grid(f.double(), y)
+    assert not scorer._supports_fused_grid(f, y.half())
+    assert not scorer._supports_fused_grid(
+        f.transpose(2, 3).contiguous().transpose(2, 3), y
+    )
+    scorer._weights = torch.ones(1, 3, dtype=torch.float64)
+    assert not scorer._supports_fused_grid(f, y)
+
+    scorer = _grid_scorer(settings, y, nan_policy="mask")
+    assert not scorer._supports_fused_grid(f, y)
+    item = WorkItem(time=T0, final_lead_time=LEADS[-1], member_ids=tuple(range(16)))
+    scorer.begin_item(item)
+    f[0, 0, 1, 0] = float("nan")
+    scorer._step(f, LEADS[0], tuple(VARIABLES), [0, 1])
+    scorer._flush(item)
+    state = {k: v for stat in scorer.statistics for k, v in stat.state().items()}
+    assert state["w_sum"][0].tolist() == [7.125, 8.125]
+    assert state["crps_t1"][0].tolist() == [114.0, 130.0]
+
+
+@pytest.mark.parametrize(
+    "override",
+    [
+        {"crps": "false"},
+        {"mae": "true"},
+        {"lsd": "true"},
+        {"pairwise_variables": "[t2m]"},
+        {"crps_kernel": "pairwise"},
+        {"moment_comm_dtype": "float32"},
+        {"pairwise_comm_dtype": "float32"},
+    ],
+)
+def test_fused_grid_unsupported_statistics(tmp_path, override):
+    _, settings = _settings(tmp_path, **override)
+    y = torch.zeros(2, 3, 5)
+    assert not _grid_scorer(settings, y)._supports_fused_grid(
+        torch.ones(16, *y.shape), y
+    )
+
+
+def test_fused_grid_same_input_cuda(tmp_path, monkeypatch):
+    if not torch.cuda.is_available():
+        pytest.skip("requires CUDA")
+    tl = pytest.importorskip("triton.language")
+    if not hasattr(tl, "histogram") or not hasattr(tl, "sort"):
+        pytest.skip("requires Triton histogram and sort")
+    if torch.version.hip or torch.cuda.get_device_capability()[0] < 8:
+        pytest.skip("requires NVIDIA SM80 or later")
+    _, settings = _settings(tmp_path)
+    rng = torch.Generator().manual_seed(17)
+    y = torch.randn(2, 3, 137, generator=rng).cuda()
+    f = y + torch.randn(16, *y.shape, generator=rng).cuda()
+    f[:, 0, :, 0] = y[0, :, 0]
+    item = WorkItem(time=T0, final_lead_time=LEADS[-1], member_ids=tuple(range(16)))
+    generic, fused = (_grid_scorer(settings, y) for _ in range(2))
+    for scorer in (generic, fused):
+        scorer.begin_item(item)
+    monkeypatch.setattr(generic, "_try_fused_grid", lambda *args: False)
+    # An earlier deferred generic result must not overwrite the fused step.
+    previous = (f * 2).transpose(2, 3).contiguous().transpose(2, 3)
+    fused._step(previous, LEADS[0], tuple(reversed(VARIABLES)), [1, 0], [0, 1])
+    monkeypatch.setattr(
+        fused, "_materialize", lambda ctx: pytest.fail("unexpected fallback")
+    )
+    for i, lead in enumerate(LEADS):
+        if i == 1:
+            f[15, 0, 2, -1] = float("inf")
+        if i == 2:
+            y[1, 0, 0] = float("nan")
+        for scorer in (generic, fused):
+            scorer._step(f, lead, tuple(reversed(VARIABLES)), [1, 0], [0, 1])
+    for scorer in (generic, fused):
+        scorer._flush(item)
+    for actual, expected in zip(fused.statistics, generic.statistics, strict=True):
+        for key, value in actual.state().items():
+            torch.testing.assert_close(
+                value,
+                expected.state()[key],
+                rtol=1e-9,
+                atol=1e-9,
+                msg=lambda s: f"{key}: {s}",
+            )
+
+
 # ---------------------------------------------------------------------------
 # Settings
 # ---------------------------------------------------------------------------
