@@ -310,6 +310,43 @@ def test_archive_pipeline(tmp_path, monkeypatch, size):
     assert xr.open_zarr(root / "scores.zarr").sizes == scores.sizes
 
 
+def test_deferred_archive_failure_and_resume(tmp_path, monkeypatch):
+    from threading import Event
+
+    import main
+    from src.obs_scoring import archive
+
+    from test.test_online import T1, _online_cfg
+
+    _install_protocol(monkeypatch)
+    cfg = _online_cfg(tmp_path, 2, ["scoring.online.defer_stats_writes=true"])
+    cfg.scoring.online.observations = {"archive": "/reports", "pairs": True}
+    root = tmp_path / "outputs" / "obs_scores"
+    following = Event()
+    begin = obs_online.ObservationScorer.begin_item
+
+    def start(scorer, item):
+        begin(scorer, item)
+        if item.time == T1:
+            following.set()
+
+    def fail(*args):
+        assert following.wait(10)
+        raise OSError("part write failed")
+
+    with monkeypatch.context() as patch:
+        patch.setattr(obs_online.ObservationScorer, "begin_item", start)
+        patch.setattr(archive, "_write", fail)
+        with pytest.raises(OSError, match="part write failed"):
+            main.run(cfg, "cpu")
+    assert not list(root.glob("done/*"))
+    assert len(list(root.glob("pairs/*.parquet"))) == 1
+    cfg.resume = True
+    main.run(cfg, "cpu")
+    for directory in ("done", "parts", "pairs"):
+        assert len(list((root / directory).iterdir())) == 2
+
+
 def test_archive_deterministic_pairs_before_filtering(tmp_path, monkeypatch):
     from concurrent.futures import Future
 
@@ -361,6 +398,8 @@ def _archive_rank(rank, tmp_path):
     import torch.distributed as dist
     from src.online import GroupComm, group_for_rank
 
+    from earth2studio.run.pipeline import DeferredSync
+
     dist.init_process_group(
         "gloo", init_method=f"file://{tmp_path}/group", rank=rank, world_size=2
     )
@@ -383,9 +422,11 @@ def _archive_rank(rank, tmp_path):
                 lat=np.array([90.0, -90.0]),
                 lon=np.array([0.0, 180.0]),
             )
+            sync = scorer.wrap_sync(DeferredSync(lambda: None))
             scorer.begin_item(item)
             scorer.update(torch.full((1, 1, 1, 2, 2), 2.0 + 2 * rank), coords)
             scorer.finish_item(item)
+            sync.flush()
             scorer.close()
     finally:
         dist.destroy_process_group()

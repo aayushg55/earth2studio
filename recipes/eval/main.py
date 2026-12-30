@@ -249,6 +249,7 @@ def run(cfg: DictConfig, device: torch.device | str = "cpu") -> None:
                 torch.device(device),
             )
             scorer = WithObservations(scorer, obs_scorer)
+            sync = obs_scorer.wrap_sync(sync)
         Pipeline(
             runner,
             output=output,

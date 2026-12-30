@@ -5,7 +5,6 @@
 from __future__ import annotations
 
 from collections import defaultdict
-from concurrent.futures import ThreadPoolExecutor
 from contextlib import ExitStack
 from pathlib import Path
 
@@ -123,21 +122,53 @@ def _score(settings, init, valid, obs, x, regions, write_pairs):
     return pd.DataFrame(records).assign(init=init, lead_time=lead)
 
 
-def publish_item(settings, root, time, rank, comm, device, pending):
-    """Gather report samples by lead and publish one part on the group root."""
-    init = pd.Timestamp(time)
-    name = f"{init:%Y%m%dT%H%M}_r{rank:04d}.parquet"
+def publish_item(settings, root, time, rank, comm, device, pending, executor=None):
+    """Keep collectives on the rollout thread and hand CPU samples to the writer."""
     cycles = defaultdict(list)
     with comm.checked("sample observations"):
         for future in pending:
             valid, obs, local = future.result()
             cycles[valid].append((obs, local))
         pending.clear()
-        regions = standard_regions()
     if not comm.all_agree(len(cycles), device):
         raise ValueError("Inconsistent observation lead counts")
-    results = []
+    samples = []
     versions = set()
+    for valid in sorted(cycles):
+        with comm.checked("pack observations"):
+            frames, arrays = zip(*cycles.pop(valid))
+            versions.update(str(frame.attrs["qc_version"]) for frame in frames)
+            obs = pd.concat(frames, ignore_index=True)
+            local = torch.as_tensor(np.concatenate(arrays), device=device)
+        if not comm.all_agree(len(obs), device):
+            raise ValueError(f"Different report counts at {valid}")
+        buffers, _ = comm.all_gather(local)
+        with comm.checked("collect observations"):
+            if comm.is_root:
+                samples.append((valid, obs, torch.cat(buffers, dim=1).cpu().numpy()))
+    with comm.checked("publish observations"):
+        if comm.is_root:
+            if len(versions) != 1:
+                raise ValueError(f"Expected one observation QC version, got {versions}")
+            args = (
+                settings,
+                root,
+                pd.Timestamp(time),
+                rank,
+                comm.group.ensemble_size,
+                samples,
+                versions.pop(),
+            )
+            if executor is not None:
+                return executor.submit(_publish, *args)
+            _publish(*args)
+    return None
+
+
+def _publish(settings, root, init, rank, size, samples, version):
+    name = f"{init:%Y%m%dT%H%M}_r{rank:04d}.parquet"
+    regions = standard_regions()
+    results = []
     pair_path = root / "pairs" / name
     temp = pair_path.with_suffix(".parquet.tmp")
     writer = None
@@ -155,40 +186,14 @@ def publish_item(settings, root, time, rank, comm, device, pending):
             )
         writer.write_table(table)
 
-    with ExitStack() as stack, ThreadPoolExecutor(1) as worker:
-        for valid in sorted(cycles):
-            with comm.checked("pack observations"):
-                frames, arrays = zip(*cycles.pop(valid))
-                versions.update(str(frame.attrs["qc_version"]) for frame in frames)
-                obs = pd.concat(frames, ignore_index=True)
-                local = torch.as_tensor(np.concatenate(arrays), device=device)
-            if not comm.all_agree(len(obs), device):
-                raise ValueError(f"Different report counts at {valid}")
-            buffers, _ = comm.all_gather(local)
-            with comm.checked("collect observations"):
-                if comm.is_root:
-                    if len(results) >= 2:
-                        results[-2].result()
-                    x = torch.cat(buffers, dim=1).cpu().numpy()
-                    results.append(
-                        worker.submit(
-                            _score, settings, init, valid, obs, x, regions, write_pairs
-                        )
-                    )
-        with comm.checked("write observation statistics"):
-            if not comm.is_root:
-                return
-            if len(versions) != 1:
-                raise ValueError(f"Expected one observation QC version, got {versions}")
-            part = pd.concat([f.result() for f in results], ignore_index=True)
-            stack.close()
-            if writer is not None:
-                temp.replace(pair_path)
-            part.attrs.update(
-                qc_version=versions.pop(),
-                **_metadata(settings, comm.group.ensemble_size),
-            )
-            _write(part, root / "parts" / name)
+    with ExitStack() as stack:
+        for valid, obs, x in samples:
+            results.append(_score(settings, init, valid, obs, x, regions, write_pairs))
+    part = pd.concat(results, ignore_index=True)
+    if writer is not None:
+        temp.replace(pair_path)
+    part.attrs.update(qc_version=version, **_metadata(settings, size))
+    _write(part, root / "parts" / name)
 
 
 def _metadata(settings, size):

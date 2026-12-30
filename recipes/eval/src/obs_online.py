@@ -461,6 +461,22 @@ class ObservationScorer:
         )
         self._item: WorkItem | None = None
         self._pending: list[Future] = []
+        self._publication: tuple[WorkItem, Future | None] | None = None
+        self._defer = False
+
+    def wrap_sync(self, sync):
+        """Join observation writes at the same progress boundary as grid writes."""
+        from earth2studio.run.pipeline import DeferredSync
+
+        if not self._settings.use_archive or not isinstance(sync, DeferredSync):
+            return sync
+        self._defer = True
+
+        def flush() -> None:
+            self._finish_publication()
+            sync.flush()
+
+        return DeferredSync(flush)
 
     def begin_item(self, item: WorkItem) -> None:
         # Outputs of an earlier, unfinished attempt at this IC, possibly from
@@ -555,6 +571,7 @@ class ObservationScorer:
                 )
 
     def finish_item(self, item: WorkItem) -> None:
+        future = None
         with self._comm.checked("observation writes"):
             if self._staged is not None:
                 self._staged.result()
@@ -564,7 +581,7 @@ class ObservationScorer:
         if self._settings.use_archive:
             from .obs_scoring.archive import publish_item
 
-            publish_item(
+            future = publish_item(
                 self._settings,
                 self._root,
                 item.time,
@@ -572,15 +589,27 @@ class ObservationScorer:
                 self._comm,
                 self._device,
                 self._pending,
+                executor=self._pool if self._defer else None,
             )
+        self._publication = item, future
+        self._item = None
+        if not self._defer:
+            self._finish_publication()
+
+    def _finish_publication(self) -> None:
+        if self._publication is None:
+            return
+        item, future = self._publication
+        self._publication = None
         with self._comm.checked("observation marker"):
+            if future is not None:
+                future.result()
             if self._comm.is_root:
                 marker = _done_dir(self._root, self._settings) / _online_marker_name(
                     np.datetime64(item.time)
                 )
                 marker.parent.mkdir(parents=True, exist_ok=True)
                 marker.touch()
-        self._item = None
 
     def _write_item(self, item: WorkItem) -> None:
         steps = len(self._pending)
