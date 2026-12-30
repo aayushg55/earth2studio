@@ -14,7 +14,7 @@
 # See the License for the specific language governing permissions and
 # limitations under the License.
 
-"""Single-pass statistics for a local 16-member latitude-longitude ensemble."""
+"""Single-pass statistics for a local latitude-longitude ensemble."""
 
 import torch
 import triton
@@ -43,6 +43,7 @@ def _partial(
     height: tl.constexpr,
     width: tl.constexpr,
     variables: tl.constexpr,
+    members: tl.constexpr,
     block: tl.constexpr,
     tiles: tl.constexpr,
 ):
@@ -51,7 +52,7 @@ def _partial(
     row = tile // tiles
     col = tile % tiles * block + tl.arange(0, block)
     p = (v * height + row) * width + col
-    m = tl.arange(0, 16)
+    m = tl.arange(0, members)
     f = tl.load(
         forecast + p[:, None] + m[None, :] * (variables * height * width),
         col[:, None] < width,
@@ -62,26 +63,30 @@ def _partial(
     valid = (
         (col < width)
         & (tl.abs(y) < float("inf"))
-        & (tl.sum((tl.abs(f) < float("inf")).to(tl.int32), 1) == 16)
+        & (tl.sum((tl.abs(f) < float("inf")).to(tl.int32), 1) == members)
     )
     dy = tl.where(valid, y, 0.0).to(tl.float64)
     d = tl.where(valid[:, None], f - y[:, None], 0.0)
     dd = d.to(tl.float64)
     s1 = tl.sum(dd, 1)
     s2 = tl.sum(dd * dd, 1)
-    mu = dy + s1 * 0.0625
+    mean_error = s1 / members
+    mu = dy + mean_error
     # Only the sorted CRPS pair term uses wire precision.
     sd = tl.sort(d.to(tl.bfloat16).to(tl.float32), dim=1)
     shifted = sd - tl.min(sd, 1)[:, None]
-    pair = tl.sum((shifted * (2 * m[None, :] - 15).to(tl.float32)).to(tl.float64), 1)
+    coef = (2 * m + 1 - members).to(tl.float32)
+    pair = tl.sum((shifted * coef[None, :]).to(tl.float64), 1)
     below = tl.sum((f < y[:, None]).to(tl.int32), 1)
-    hist = tl.histogram(tl.where(valid, below, 31), 32)
+    hist = tl.histogram(tl.where(valid, below, members + 1), 2 * members)
     stride = height * tiles
-    base = out + v * 44 * stride + tile
+    base = out + v * (12 + 2 * members) * stride + tile
     count = tl.sum(valid.to(tl.int32), 0)
     tl.store(base, count * weight)
-    tl.store(base + stride, tl.sum(s1 * s1, 0) * (weight / 256.0))
-    tl.store(base + 2 * stride, tl.sum(s2 - s1 * s1 * 0.0625, 0) * (weight / 15.0))
+    tl.store(base + stride, tl.sum(mean_error * mean_error, 0) * weight)
+    tl.store(
+        base + 2 * stride, tl.sum(s2 - s1 * mean_error, 0) * (weight / (members - 1))
+    )
     tl.store(base + 3 * stride, tl.sum(mu, 0) * weight)
     tl.store(base + 4 * stride, tl.sum(dy, 0) * weight)
     tl.store(base + 5 * stride, tl.sum(mu * mu, 0) * weight)
@@ -90,27 +95,29 @@ def _partial(
     tl.store(base + 8 * stride, tl.sum(tl.sum(tl.abs(dd), 1), 0) * weight)
     tl.store(base + 9 * stride, tl.sum(pair, 0) * weight)
     tl.store(base + (10 + m) * stride, tl.sum((d * d).to(tl.float64), 0) * weight)
-    bins = tl.arange(0, 32)
-    tl.store(base + (26 + bins) * stride, hist * weight, bins < 17)
-    tl.store(base + 43 * stride, count)
+    bins = tl.arange(0, 2 * members)
+    tl.store(base + (10 + members + bins) * stride, hist * weight, bins <= members)
+    tl.store(base + (11 + 2 * members) * stride, count)
 
 
 def score_grid(
     f: torch.Tensor, y: torch.Tensor, weights: torch.Tensor
 ) -> dict[str, torch.Tensor]:
     """Reduce tiles and drop whole variables containing any nonfinite point."""
-    _, variables, height, width = f.shape
+    members, variables, height, width = f.shape
     block = 128
     tiles = triton.cdiv(width, block)
+    sizes = (len(_SCALARS), members, members + 1, 1)
     out = torch.empty(
-        (variables, 44, height * tiles), device=f.device, dtype=torch.float64
+        (variables, sum(sizes), height * tiles), device=f.device, dtype=torch.float64
     )
     with torch.cuda.device(f.device):
         _partial[(height * tiles, variables)](
-            f, y, weights, out, height, width, variables, block, tiles
+            f, y, weights, out, height, width, variables, members, block, tiles
         )
     data = out.sum(-1)
-    data = torch.where(data[:, 43:] == height * width, data, 0.0)
-    values = dict(zip(_SCALARS, data[:, :10].T, strict=True))
-    values.update(sse_member=data[:, 10:26].T, rank_counts=data[:, 26:43].T)
+    data = torch.where(data[:, -1:] == height * width, data, 0.0)
+    scalars, errors, ranks, _ = data.T.split(sizes)
+    values = dict(zip(_SCALARS, scalars, strict=True))
+    values.update(sse_member=errors, rank_counts=ranks)
     return values

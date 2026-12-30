@@ -3246,10 +3246,11 @@ class OnlineScorer:
     def _supports_fused_grid(self, f: torch.Tensor, y: torch.Tensor) -> bool:
         """Check the local statistics and tensor contract before CUDA dispatch."""
         settings = self._settings
+        members = self._ensemble_size
         return (
             self._comm.group.group_size == 1
             and not self._comm.active
-            and self._ensemble_size == 16
+            and members in (8, 16, 32)
             and self._spatial_dims == ("lat", "lon")
             and self._nan_policy == "propagate"
             and not self._valid_ranges
@@ -3258,7 +3259,7 @@ class OnlineScorer:
             and settings.moment_comm_dtype == torch.float64
             and settings.pairwise_comm_dtype == torch.bfloat16
             and settings.pairwise_variables is None
-            and crps_kernel_for(settings.crps_kernel, 16) == "sorted"
+            and crps_kernel_for(settings.crps_kernel, members) == "sorted"
             and tuple(map(type, self._statistics))
             == (
                 WeightSum,
@@ -3270,12 +3271,16 @@ class OnlineScorer:
                 FairCRPS,
             )
             and f.ndim == 4
-            and f.shape[0] == 16
+            and f.shape[0] == members
             and f.shape[1:] == y.shape
             and f.shape[1] <= 65535
             # Both the member and partial-buffer offsets use signed int32.
             and 0 < f.numel() < 2**31
-            and 44 * y.shape[0] * y.shape[1] * ((y.shape[2] + 127) // 128) < 2**31
+            and (12 + 2 * members)
+            * y.shape[0]
+            * y.shape[1]
+            * ((y.shape[2] + 127) // 128)
+            < 2**31
             and f.dtype == y.dtype == torch.float32
             and self._weights.shape == (f.shape[2], 1)
             and self._weights.dtype == torch.float64

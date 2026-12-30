@@ -366,13 +366,13 @@ def _finalize(cfg: DictConfig) -> xr.Dataset:
     return xr.open_zarr(finalize_stats(cfg), consolidated=True)
 
 
-def _grid_scorer(settings, truth, **kwargs):
+def _grid_scorer(settings, truth, members=16, **kwargs):
     cache = SimpleNamespace(
         get=lambda time: truth, discard_pending=lambda: None, prefetch_depth=0
     )
     return OnlineScorer(
         settings=settings,
-        comm=_single_comm(16),
+        comm=_single_comm(members),
         verification=cache,
         climatology=None,
         variables=VARIABLES,
@@ -393,6 +393,7 @@ def test_fused_grid_cpu_fallback(tmp_path):
     assert scorer._supports_fused_grid(f, y)
     assert not scorer._try_fused_grid(f, y, 0, [0, 1])
     assert not scorer._supports_fused_grid(f[:8], y)
+    assert not _grid_scorer(settings, y, 12)._supports_fused_grid(f[:12], y)
     assert not scorer._supports_fused_grid(f.double(), y)
     assert not scorer._supports_fused_grid(f, y.half())
     assert not scorer._supports_fused_grid(
@@ -433,7 +434,8 @@ def test_fused_grid_unsupported_statistics(tmp_path, override):
     )
 
 
-def test_fused_grid_same_input_cuda(tmp_path, monkeypatch):
+@pytest.mark.parametrize("members", [8, 16, 32])
+def test_fused_grid_same_input_cuda(tmp_path, monkeypatch, members):
     if not torch.cuda.is_available():
         pytest.skip("requires CUDA")
     tl = pytest.importorskip("triton.language")
@@ -444,10 +446,12 @@ def test_fused_grid_same_input_cuda(tmp_path, monkeypatch):
     _, settings = _settings(tmp_path)
     rng = torch.Generator().manual_seed(17)
     y = torch.randn(2, 3, 137, generator=rng).cuda()
-    f = y + torch.randn(16, *y.shape, generator=rng).cuda()
+    f = y + torch.randn(members, *y.shape, generator=rng).cuda()
     f[:, 0, :, 0] = y[0, :, 0]
-    item = WorkItem(time=T0, final_lead_time=LEADS[-1], member_ids=tuple(range(16)))
-    generic, fused = (_grid_scorer(settings, y) for _ in range(2))
+    item = WorkItem(
+        time=T0, final_lead_time=LEADS[-1], member_ids=tuple(range(members))
+    )
+    generic, fused = (_grid_scorer(settings, y, members) for _ in range(2))
     for scorer in (generic, fused):
         scorer.begin_item(item)
     monkeypatch.setattr(generic, "_try_fused_grid", lambda *args: False)
@@ -459,7 +463,7 @@ def test_fused_grid_same_input_cuda(tmp_path, monkeypatch):
     )
     for i, lead in enumerate(LEADS):
         if i == 1:
-            f[15, 0, 2, -1] = float("inf")
+            f[-1, 0, 2, -1] = float("inf")
         if i == 2:
             y[1, 0, 0] = float("nan")
         for scorer in (generic, fused):
