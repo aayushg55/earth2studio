@@ -3250,7 +3250,7 @@ class OnlineScorer:
         return (
             self._comm.group.group_size == 1
             and not self._comm.active
-            and members in (8, 16, 32)
+            and 2 <= members <= 128
             and self._spatial_dims == ("lat", "lon")
             and self._nan_policy == "propagate"
             and not self._valid_ranges
@@ -3259,7 +3259,7 @@ class OnlineScorer:
             and settings.moment_comm_dtype == torch.float64
             and settings.pairwise_comm_dtype == torch.bfloat16
             and settings.pairwise_variables is None
-            and crps_kernel_for(settings.crps_kernel, members) == "sorted"
+            and settings.crps_kernel in ("auto", "sorted")
             and tuple(map(type, self._statistics))
             == (
                 WeightSum,
@@ -3274,13 +3274,7 @@ class OnlineScorer:
             and f.shape[0] == members
             and f.shape[1:] == y.shape
             and f.shape[1] <= 65535
-            # Both the member and partial-buffer offsets use signed int32.
-            and 0 < f.numel() < 2**31
-            and (12 + 2 * members)
-            * y.shape[0]
-            * y.shape[1]
-            * ((y.shape[2] + 127) // 128)
-            < 2**31
+            and 0 < y.numel() < 2**31
             and f.dtype == y.dtype == torch.float32
             and self._weights.shape == (f.shape[2], 1)
             and self._weights.dtype == torch.float64
@@ -3310,7 +3304,8 @@ class OnlineScorer:
         # Drain a preceding generic step before overwriting any of its columns.
         if isinstance(crps, FairCRPS) and crps._exchange._pending is not None:
             crps.flush(self._flush_context())
-        values = score_grid(f, y, self._weights)
+        kernel = crps_kernel_for(self._settings.crps_kernel, self._ensemble_size)
+        values = score_grid(f, y, self._weights, kernel == "pairwise")
         columns = torch.tensor(var_index, device=f.device)
         for stat in self._statistics:
             for name, buf in stat.state().items():

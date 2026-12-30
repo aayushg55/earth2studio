@@ -44,6 +44,8 @@ def _partial(
     width: tl.constexpr,
     variables: tl.constexpr,
     members: tl.constexpr,
+    lanes: tl.constexpr,
+    pair_fp64: tl.constexpr,
     block: tl.constexpr,
     tiles: tl.constexpr,
 ):
@@ -51,11 +53,12 @@ def _partial(
     tile = tl.program_id(0)
     row = tile // tiles
     col = tile % tiles * block + tl.arange(0, block)
-    p = (v * height + row) * width + col
-    m = tl.arange(0, members)
+    p = (v.to(tl.int64) * height + row) * width + col
+    m = tl.arange(0, lanes)
+    active = m < members
     f = tl.load(
-        forecast + p[:, None] + m[None, :] * (variables * height * width),
-        col[:, None] < width,
+        forecast + p[:, None] + m[None, :].to(tl.int64) * (variables * height * width),
+        (col[:, None] < width) & active[None, :],
         0.0,
     )
     y = tl.load(truth + p, col < width, 0.0)
@@ -63,24 +66,27 @@ def _partial(
     valid = (
         (col < width)
         & (tl.abs(y) < float("inf"))
-        & (tl.sum((tl.abs(f) < float("inf")).to(tl.int32), 1) == members)
+        & (tl.sum((tl.abs(f) < float("inf")).to(tl.int32), 1) == lanes)
     )
     dy = tl.where(valid, y, 0.0).to(tl.float64)
-    d = tl.where(valid[:, None], f - y[:, None], 0.0)
+    d = tl.where(valid[:, None] & active[None, :], f - y[:, None], 0.0)
     dd = d.to(tl.float64)
     s1 = tl.sum(dd, 1)
     s2 = tl.sum(dd * dd, 1)
     mean_error = s1 / members
     mu = dy + mean_error
-    # Only the sorted CRPS pair term uses wire precision.
-    sd = tl.sort(d.to(tl.bfloat16).to(tl.float32), dim=1)
-    shifted = sd - tl.min(sd, 1)[:, None]
+    # Sort padding after the real members and exclude it from the pair sum.
+    wire = d.to(tl.bfloat16).to(tl.float32)
+    sd = tl.sort(tl.where(active[None, :], wire, float("inf")), dim=1)
+    if pair_fp64:
+        sd = sd.to(tl.float64)
+    shifted = tl.where(active[None, :], sd - tl.min(sd, 1)[:, None], 0.0)
     coef = (2 * m + 1 - members).to(tl.float32)
     pair = tl.sum((shifted * coef[None, :]).to(tl.float64), 1)
-    below = tl.sum((f < y[:, None]).to(tl.int32), 1)
-    hist = tl.histogram(tl.where(valid, below, members + 1), 2 * members)
+    below = tl.sum(((f < y[:, None]) & active[None, :]).to(tl.int32), 1)
+    hist = tl.histogram(tl.where(valid, below, members + 1), 2 * lanes)
     stride = height * tiles
-    base = out + v * (12 + 2 * members) * stride + tile
+    base = out + v.to(tl.int64) * (12 + 2 * members) * stride + tile
     count = tl.sum(valid.to(tl.int32), 0)
     tl.store(base, count * weight)
     tl.store(base + stride, tl.sum(mean_error * mean_error, 0) * weight)
@@ -94,18 +100,21 @@ def _partial(
     tl.store(base + 7 * stride, tl.sum(mu * dy, 0) * weight)
     tl.store(base + 8 * stride, tl.sum(tl.sum(tl.abs(dd), 1), 0) * weight)
     tl.store(base + 9 * stride, tl.sum(pair, 0) * weight)
-    tl.store(base + (10 + m) * stride, tl.sum((d * d).to(tl.float64), 0) * weight)
-    bins = tl.arange(0, 2 * members)
+    tl.store(
+        base + (10 + m) * stride, tl.sum((d * d).to(tl.float64), 0) * weight, active
+    )
+    bins = tl.arange(0, 2 * lanes)
     tl.store(base + (10 + members + bins) * stride, hist * weight, bins <= members)
     tl.store(base + (11 + 2 * members) * stride, count)
 
 
 def score_grid(
-    f: torch.Tensor, y: torch.Tensor, weights: torch.Tensor
+    f: torch.Tensor, y: torch.Tensor, weights: torch.Tensor, pair_fp64: bool
 ) -> dict[str, torch.Tensor]:
     """Reduce tiles and drop whole variables containing any nonfinite point."""
     members, variables, height, width = f.shape
-    block = 128
+    lanes = triton.next_power_of_2(members)
+    block = min(128, 4096 // lanes)
     tiles = triton.cdiv(width, block)
     sizes = (len(_SCALARS), members, members + 1, 1)
     out = torch.empty(
@@ -113,7 +122,18 @@ def score_grid(
     )
     with torch.cuda.device(f.device):
         _partial[(height * tiles, variables)](
-            f, y, weights, out, height, width, variables, members, block, tiles
+            f,
+            y,
+            weights,
+            out,
+            height,
+            width,
+            variables,
+            members,
+            lanes,
+            pair_fp64,
+            block,
+            tiles,
         )
     data = out.sum(-1)
     data = torch.where(data[:, -1:] == height * width, data, 0.0)

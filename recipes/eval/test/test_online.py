@@ -393,7 +393,9 @@ def test_fused_grid_cpu_fallback(tmp_path):
     assert scorer._supports_fused_grid(f, y)
     assert not scorer._try_fused_grid(f, y, 0, [0, 1])
     assert not scorer._supports_fused_grid(f[:8], y)
-    assert not _grid_scorer(settings, y, 12)._supports_fused_grid(f[:12], y)
+    assert not _grid_scorer(settings, y, 129)._supports_fused_grid(
+        torch.ones(129, *y.shape), y
+    )
     assert not scorer._supports_fused_grid(f.double(), y)
     assert not scorer._supports_fused_grid(f, y.half())
     assert not scorer._supports_fused_grid(
@@ -434,7 +436,7 @@ def test_fused_grid_unsupported_statistics(tmp_path, override):
     )
 
 
-@pytest.mark.parametrize("members", [8, 16, 32])
+@pytest.mark.parametrize("members", [2, 3, 7, 8, 12, 16, 31, 32, 50, 64, 65, 127, 128])
 def test_fused_grid_same_input_cuda(tmp_path, monkeypatch, members):
     if not torch.cuda.is_available():
         pytest.skip("requires CUDA")
@@ -448,6 +450,7 @@ def test_fused_grid_same_input_cuda(tmp_path, monkeypatch, members):
     y = torch.randn(2, 3, 137, generator=rng).cuda()
     f = y + torch.randn(members, *y.shape, generator=rng).cuda()
     f[:, 0, :, 0] = y[0, :, 0]
+    f[:, 0, :, 1] = y[0, :, 1] - 1
     item = WorkItem(
         time=T0, final_lead_time=LEADS[-1], member_ids=tuple(range(members))
     )
