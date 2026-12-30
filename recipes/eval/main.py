@@ -269,8 +269,8 @@ def run(cfg: DictConfig, device: torch.device | str = "cpu") -> None:
             online_run.close()
     if online_run is not None:
         online_run.finalize()
-    if observations is not None and rank == 0:
-        finalize_observation_scores(cfg)
+    if observations is not None:
+        all_agree(lambda: finalize_observation_scores(cfg), rank == 0)
 
 
 @hydra.main(version_base=None, config_path="cfg", config_name="default")

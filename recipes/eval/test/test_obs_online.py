@@ -233,3 +233,178 @@ def test_pipeline_replays_only_missing_observation_markers(
     main.run(cfg, device)
     assert len(calls) == 6
     assert {init for init, _, _ in calls} == {first}
+
+
+def _load_reports(archive, valid, references):
+    assert archive == "/reports" and references == ["era5", "ifs_hres"]
+    obs = pd.DataFrame(
+        dict(
+            report_id=[1, 2, 3],
+            field=["tas", "tas", "Q850"],
+            time=valid,
+            lat=0.0,
+            lon=0.0,
+            obs=[2.0, 50.0, 0.0],
+            era5=1.0,
+            ifs_hres=2.0,
+        )
+    )
+    obs.attrs["qc_version"] = "synthetic"
+    return obs
+
+
+def _apply_protocol(obs, predictions, protocol, references):
+    assert protocol == "wmo" and references == ["era5", "ifs_hres"]
+    assert list(obs.report_id) == [1, 2]
+    predictions += 1
+    return obs.iloc[:1], predictions[:1], {"rejected": 1}
+
+
+def _install_protocol(monkeypatch):
+    import sys
+    from types import SimpleNamespace
+
+    monkeypatch.setitem(
+        sys.modules,
+        "healda_obs",
+        SimpleNamespace(load_reports=_load_reports, apply_protocol=_apply_protocol),
+    )
+
+
+@pytest.mark.parametrize("size", [1, 2])
+def test_archive_pipeline(tmp_path, monkeypatch, size):
+    import main
+    import xarray as xr
+
+    from test.test_online import _online_cfg
+
+    _install_protocol(monkeypatch)
+    cfg = _online_cfg(tmp_path, size)
+    cfg.ensemble_size = size
+    cfg.scoring.online.observations = {"archive": "/reports", "pairs": size > 1}
+    main.run(cfg, "cpu")
+    root = tmp_path / "outputs" / "obs_scores"
+    stats = xr.open_zarr(root / "stats.zarr")
+    scores = xr.open_zarr(root / "scores.zarr")
+    assert scores.attrs["qc_version"] == "synthetic"
+    assert scores.attrs["protocol"] == "wmo"
+    assert scores.attrs["references"] == ["era5", "ifs_hres"]
+    assert scores.count_rejected.shape == (2, 3)
+    assert scores.valid_time.dims == ("time", "lead_time")
+    np.testing.assert_array_equal(scores.valid_time, scores.time + scores.lead_time)
+    np.testing.assert_array_equal(scores.count_rejected, 1)
+    assert list(scores.field.values) == ["tas"]
+    np.testing.assert_array_equal(stats.w_sum.sel(region="global"), 1)
+    if size == 1:
+        assert "crps" not in scores and "ensemble" not in scores.dims
+        assert not (root / "pairs").exists()
+    else:
+        assert scores.sizes["ensemble"] == 2
+        assert scores.mse.dims == ("time", "region", "ensemble", "lead_time", "field")
+        assert len(list(root.glob("pairs/*_r*.parquet"))) == 2
+        assert "crps" in scores
+    cfg.resume = True
+    next(root.glob("parts/*.parquet")).unlink()
+    main.run(cfg, "cpu")
+    assert len(list(root.glob("parts/*.parquet"))) == 2
+    assert xr.open_zarr(root / "scores.zarr").sizes == scores.sizes
+
+
+def test_archive_deterministic_pairs_before_filtering(tmp_path, monkeypatch):
+    from concurrent.futures import Future
+
+    import xarray as xr
+    from src.obs_scoring.archive import finalize, publish_item
+    from src.online import GroupComm, group_for_rank
+
+    _install_protocol(monkeypatch)
+    comm = GroupComm(group_for_rank(0, 1, 1, 1), device="cpu")
+    settings = ObservationSettings(archive="/reports", pairs=True)
+    valid = pd.Timestamp("2024-01-01")
+    obs = _load_reports(settings.archive, valid, settings.references).iloc[:2]
+    future = Future()
+    future.set_result((valid, obs, np.array([[3.0], [4.0]])))
+    publish_item(settings, tmp_path, valid, 0, comm, torch.device("cpu"), [future])
+    pairs = pd.read_parquet(tmp_path / "pairs/20240101T0000_r0000.parquet")
+    np.testing.assert_array_equal(pairs.model, [3.0, 4.0])
+    finalize(settings, tmp_path, 1)
+    scores = xr.open_zarr(tmp_path / "scores.zarr").sel(region="global").squeeze()
+    assert scores.mse == 4
+    assert scores.reports_retained == 1
+
+
+def test_archive_unsupported_only(tmp_path, monkeypatch):
+    from concurrent.futures import Future
+
+    import xarray as xr
+    from src.obs_scoring.archive import finalize, publish_item, sample_reports
+    from src.online import GroupComm, group_for_rank
+
+    _install_protocol(monkeypatch)
+    comm = GroupComm(group_for_rank(0, 1, 1, 1), device="cpu")
+    settings = ObservationSettings(archive="/reports")
+    valid = pd.Timestamp("2024-01-01")
+    future = Future()
+    future.set_result(
+        sample_reports(
+            settings, valid, ["Z500"], np.zeros((1, 1, 2, 2)), [90, -90], [0, 180]
+        )
+    )
+    publish_item(settings, tmp_path, valid, 0, comm, torch.device("cpu"), [future])
+    finalize(settings, tmp_path, 1)
+    scores = xr.open_zarr(tmp_path / "scores.zarr")
+    assert scores.reports_available.values.item() == 0
+    assert "mse" not in scores
+
+
+def _archive_rank(rank, tmp_path):
+    import torch.distributed as dist
+    from src.online import GroupComm, group_for_rank
+
+    dist.init_process_group(
+        "gloo", init_method=f"file://{tmp_path}/group", rank=rank, world_size=2
+    )
+    try:
+        with pytest.MonkeyPatch.context() as patch:
+            _install_protocol(patch)
+            comm = GroupComm(group_for_rank(rank, 2, 2, 1), dist.group.WORLD, "cpu")
+            cfg = OmegaConf.create({"output": {"path": str(tmp_path)}})
+            settings = ObservationSettings(archive="/reports", pairs=True)
+            scorer = obs_online.ObservationScorer(
+                cfg, settings, 2, rank, comm, torch.device("cpu")
+            )
+            item = obs_online.WorkItem(
+                np.datetime64("2026-01-01"), np.timedelta64(6, "h")
+            )
+            coords = dict(
+                ensemble=np.array([rank]),
+                lead_time=np.array([6], dtype="timedelta64[h]"),
+                variable=np.array(["t2m"]),
+                lat=np.array([90.0, -90.0]),
+                lon=np.array([0.0, 180.0]),
+            )
+            scorer.begin_item(item)
+            scorer.update(torch.full((1, 1, 1, 2, 2), 2.0 + 2 * rank), coords)
+            scorer.finish_item(item)
+            scorer.close()
+    finally:
+        dist.destroy_process_group()
+
+
+def test_archive_distributed(tmp_path):
+    import xarray as xr
+    from src.obs_scoring.archive import finalize
+
+    torch.multiprocessing.spawn(_archive_rank, (tmp_path,), nprocs=2)
+    root = tmp_path / "obs_scores"
+    finalize(ObservationSettings(archive="/reports", pairs=True), root, 2)
+    pairs = pd.read_parquet(root / "pairs/20260101T0000_r0000.parquet")
+    np.testing.assert_array_equal(
+        pairs[["report_id", "m00", "m01"]], [[1, 2, 4], [2, 2, 4]]
+    )
+    scores = xr.open_zarr(root / "scores.zarr").sel(region="global").squeeze()
+    np.testing.assert_allclose(scores.mse, [1, 9])
+    assert scores.ensemble_mean_mse == 4
+    assert scores.ensemble_variance == 2
+    assert scores.crps == 1
+    assert scores.bias == 2

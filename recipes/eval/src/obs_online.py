@@ -16,7 +16,21 @@
 
 """Online scoring against observations.
 
-At every lead step of an online run the forecast is scored against the
+With a conventional ``archive``, ``healda_obs`` supplies reports and the
+protocol. Group roots publish optional raw pairs and sufficient statistics
+under ``store_dir``; finalization writes ``stats.zarr`` and ``scores.zarr``.
+``time`` is the initialization and ``valid_time`` is ``time + lead_time``.
+``count_*`` holds protocol counts by initialization and lead::
+
+    scoring:
+      online:
+        observations:
+          archive: /path/to/reports
+          protocol: wmo
+          references: [era5, ifs_hres]
+          pairs: true  # obs_scores/pairs/<init>_r<rank>.parquet
+
+For legacy cache and PrepBUFR runs the forecast is scored against the
 observations valid at ``IC + lead``, without writing the forecast.  The
 observation methodology (reading, quality control, the time window, the
 interpolation to observation points and the per-region scores) is the
@@ -34,8 +48,7 @@ the scorer's store layout with leading ``(init, lead_time[, member])``
 dimensions in place of ``time`` and the valid time as a ``time``
 coordinate.
 
-Enabled by a ``scoring.online.observations`` block; absent or null keeps
-it off::
+Legacy settings (absent or null ``observations`` disables both paths)::
 
     scoring:
       online:
@@ -62,7 +75,7 @@ import os
 import re
 from collections.abc import Sequence
 from concurrent.futures import Future, ProcessPoolExecutor, ThreadPoolExecutor
-from dataclasses import dataclass
+from dataclasses import dataclass, field
 from pathlib import Path
 from typing import Any
 
@@ -113,6 +126,8 @@ class ObservationSettings:
     obs: str = "conventional"
     cache: str | None = None
     archive: str | None = None
+    protocol: str = "wmo"
+    references: list[str] = field(default_factory=lambda: ["era5", "ifs_hres"])
     stations: str = "all"
     by_dataset: bool = False
     dedupe_surface: bool = False
@@ -124,6 +139,10 @@ class ObservationSettings:
     store_dir: str = "obs_scores"
     workers: int = 2
     stage_async: bool = False
+
+    @property
+    def use_archive(self) -> bool:
+        return self.archive is not None and self.obs == "conventional"
 
     @property
     def label(self) -> str:
@@ -160,6 +179,10 @@ def parse_observation_settings(cfg: DictConfig) -> ObservationSettings | None:
     if opts.get("system") is None:
         opts["system"] = str(cfg.get("run_id", "forecast"))
     settings = ObservationSettings(**opts)
+    if settings.use_archive:
+        if not settings.archive or not isinstance(settings.references, list):
+            raise ValueError("Expected a nonempty archive and a list of references.")
+        return settings
     settings.source  # noqa: B018  (validates cache / archive up front)
     if settings.elevation_correct and not (
         settings.orography and Path(settings.orography).is_file()
@@ -192,6 +215,8 @@ def store_root(cfg: DictConfig, settings: ObservationSettings) -> Path:
 
 
 def _done_dir(root: Path, settings: ObservationSettings) -> Path:
+    if settings.use_archive:
+        return root / "done"
     return root / "done" / settings.system
 
 
@@ -202,6 +227,8 @@ def _ic_outputs(root: Path, settings: ObservationSettings, time) -> list[Path]:
         root / "parts" / settings.system,
         root / "pairs" / settings.stations / settings.system,
     ]
+    if settings.use_archive:
+        dirs = [root / "parts", root / "pairs"]
     files = [f for d in dirs for f in d.glob(stamp)]
     marker = _done_dir(root, settings) / _online_marker_name(np.datetime64(time))
     return files + ([marker] if marker.exists() else [])
@@ -216,6 +243,17 @@ def filter_observation_completed(
         return []
     done = _done_dir(store_root(cfg, settings), settings)
     have = {f.name for f in done.glob("*.done")} if done.exists() else set()
+    if settings.use_archive:
+        parts = {
+            path.name.split("_r")[0]
+            for path in (done.parent / "parts").glob("*_r*.parquet")
+        }
+        return [
+            t
+            for t in times
+            if _online_marker_name(t) not in have
+            or f"{pd.Timestamp(t):%Y%m%dT%H%M}" not in parts
+        ]
     return [t for t in times if _online_marker_name(t) not in have]
 
 
@@ -227,6 +265,12 @@ def clear_observation_scores(cfg: DictConfig) -> None:
     if settings is None:
         return
     root = store_root(cfg, settings)
+    if settings.use_archive:
+        for name in ("parts", "pairs", "done", "stats.zarr", "scores.zarr"):
+            path = root / name
+            if path.exists():
+                shutil.rmtree(path)
+        return
     for d in (
         root / "parts" / settings.system,
         root / "pairs" / settings.stations / settings.system,
@@ -371,8 +415,7 @@ class ObservationScorer:
     """Scores each yielded forecast chunk against observations (see module docstring).
 
     Driven like :class:`src.online.OnlineScorer`: :meth:`begin_item`,
-    :meth:`update` per yielded chunk, :meth:`finish_item`.  Every rank scores
-    its own members; nothing is reduced across ranks.
+    :meth:`update` per yielded chunk, :meth:`finish_item`.
 
     Parameters
     ----------
@@ -410,7 +453,12 @@ class ObservationScorer:
         if settings.stage_async and device.type == "cuda":
             self._stream = torch.cuda.Stream(device=device)
             self._staging = ThreadPoolExecutor(max_workers=1)
-        self._pool = _spawn_pool(settings, settings.workers)
+        self._device = device
+        self._pool = (
+            ThreadPoolExecutor(max_workers=settings.workers)
+            if settings.use_archive
+            else _spawn_pool(settings, settings.workers)
+        )
         self._item: WorkItem | None = None
         self._pending: list[Future] = []
 
@@ -465,13 +513,32 @@ class ObservationScorer:
         variables = [str(v) for v in coords["variable"]]
         keep = [(i, scorer_name(v)) for i, v in enumerate(variables)]
         keep = [(i, n) for i, n in keep if n is not None]
-        if not keep:
+        if not keep and not self._settings.use_archive:
             return
-        index = torch.tensor([i for i, _ in keep], device=x.device)
+        index = torch.tensor([i for i, _ in keep], device=x.device, dtype=torch.long)
         names = [n for _, n in keep]
         lat, lon = np.asarray(coords["lat"]), np.asarray(coords["lon"])
         init = np.datetime64(self._item.time, "ns")
         for k, lead in enumerate(np.asarray(coords["lead_time"])):
+            if self._settings.use_archive:
+                from .obs_scoring.archive import sample_reports
+
+                if tuple(members) != self._comm.group.member_ids:
+                    raise ValueError("Unexpected observation ensemble member order")
+                if len(self._pending) >= self._settings.workers:
+                    self._pending[-self._settings.workers].exception()
+                self._pending.append(
+                    self._pool.submit(
+                        sample_reports,
+                        self._settings,
+                        pd.Timestamp(init + lead),
+                        names,
+                        x[k].index_select(1, index).float().cpu().numpy(),
+                        lat,
+                        lon,
+                    )
+                )
+                continue
             for m, member in enumerate(members):
                 values = x[k, m].index_select(0, index).float().cpu().share_memory_()
                 self._pending.append(
@@ -492,7 +559,20 @@ class ObservationScorer:
             if self._staged is not None:
                 self._staged.result()
                 self._staged = None
-            self._write_item(item)
+            if not self._settings.use_archive:
+                self._write_item(item)
+        if self._settings.use_archive:
+            from .obs_scoring.archive import publish_item
+
+            publish_item(
+                self._settings,
+                self._root,
+                item.time,
+                self._rank,
+                self._comm,
+                self._device,
+                self._pending,
+            )
         with self._comm.checked("observation marker"):
             if self._comm.is_root:
                 marker = _done_dir(self._root, self._settings) / _online_marker_name(
@@ -576,6 +656,13 @@ def finalize_observation_scores(cfg: DictConfig) -> None:
     """Gather the per-IC observation score tables into the scorer's zarr layout."""
     settings = parse_observation_settings(cfg)
     if settings is None:
+        return
+    if settings.use_archive:
+        from .obs_scoring.archive import finalize
+
+        finalize(
+            settings, store_root(cfg, settings), int(cfg.get("ensemble_size") or 1)
+        )
         return
     message = _gather_store(settings, str(store_root(cfg, settings)))
     logger.info(f"Observation scores: {message}")
