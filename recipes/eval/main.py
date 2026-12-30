@@ -234,6 +234,8 @@ def run(cfg: DictConfig, device: torch.device | str = "cpu") -> None:
             progress=progress,
             device=device,
             sync=sync,
+            model_lookahead=cfg.get("model_lookahead", False),
+            prefetch_ic=cfg.get("prefetch_ic", False),
         ).run(items)
     finally:
         if online_run is not None:

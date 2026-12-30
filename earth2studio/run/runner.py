@@ -24,7 +24,7 @@ components, or coupling.
 
 from __future__ import annotations
 
-from collections.abc import Callable, Hashable, Iterator, Mapping
+from collections.abc import Callable, Generator, Hashable, Iterator, Mapping
 from dataclasses import dataclass, field
 from itertools import chain
 from typing import TYPE_CHECKING, Any, Protocol, cast
@@ -583,8 +583,19 @@ class PrognosticRunner:
             outputs[name] = diagnostic(map_field(x, diagnostic.input_coords()))
         return outputs
 
-    def run_item(self, item: WorkItem) -> Iterator[Mapping[str, xr.DataArray]]:
-        """Publish the initial condition, if any, then every forecast through the final lead time."""
+    def _fetch_initial(self, item: WorkItem) -> xr.DataArray:
+        return _fetch(
+            self._initial_request(item),
+            self.input_signature,
+            self.device,
+            item,
+            self.source_member,
+        )
+
+    def run_item(
+        self, item: WorkItem, *, initial: xr.DataArray | None = None
+    ) -> Generator[Mapping[str, xr.DataArray], None, None]:
+        """Roll out through the final lead from an optional unperturbed initial field."""
         # A batch is seeded once, from its first member: stochastic members depend
         # on their batch, and member_batch=1 seeds each member alone.
         member_id = item.member_ids[0] if item.member_ids else 0
@@ -592,13 +603,7 @@ class PrognosticRunner:
         for diagnostic in self.diagnostics.values():
             _seed_model(self.seed, item.time, member_id, diagnostic)
         nsteps = self.nsteps(item.final_lead_time)
-        x = _fetch(
-            self._initial_request(item),
-            self.input_signature,
-            self.device,
-            item,
-            self.source_member,
-        )
+        x = self._fetch_initial(item) if initial is None else initial
         x = _perturb(self.perturbation, x, self.seed, item, self.device)
         if self.publishes_initial_condition:
             yield self._publish(initial_condition(x), initial=True)
