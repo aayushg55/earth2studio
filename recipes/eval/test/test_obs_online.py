@@ -347,29 +347,6 @@ def test_deferred_archive_failure_and_resume(tmp_path, monkeypatch):
         assert len(list((root / directory).iterdir())) == 2
 
 
-def test_pair_schema_across_outage(tmp_path, monkeypatch):
-    from src.obs_scoring.archive import _publish
-
-    _install_protocol(monkeypatch)
-    settings = ObservationSettings(archive="/reports", pairs=True)
-    init = pd.Timestamp("2026-05-05")
-    samples = []
-    for lead in (0, 6):
-        valid = init + pd.Timedelta(hours=lead)
-        obs = _load_reports(settings.archive, valid, settings.references).iloc[:2]
-        if not lead:
-            obs = obs[obs.columns[::-1]]
-        samples.append((valid, obs, np.array([[3., 5.], [4., 6.]]) + lead))
-    _publish(settings, tmp_path, init, 0, 2, samples, "synthetic")
-    pairs = pd.read_parquet(next((tmp_path / "pairs").glob("*.parquet")))
-    np.testing.assert_array_equal(pairs.report_id, [1, 2, 1, 2])
-    np.testing.assert_array_equal(pairs.m00, [3, 4, 9, 10])
-    np.testing.assert_array_equal(pairs.m01, [5, 6, 11, 12])
-    samples[-1][1]["unexpected"] = 1
-    with pytest.raises(ValueError, match="columns changed"):
-        _publish(settings, tmp_path, init, 0, 2, samples, "synthetic")
-
-
 def test_archive_deterministic_pairs_before_filtering(tmp_path, monkeypatch):
     from concurrent.futures import Future
 

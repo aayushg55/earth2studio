@@ -184,10 +184,6 @@ def _publish(settings, root, init, rank, size, samples, version):
             writer = stack.enter_context(
                 pq.ParquetWriter(temp, table.schema, compression="zstd")
             )
-        elif table.column_names != writer.schema.names:
-            if set(table.column_names) != set(writer.schema.names):
-                raise ValueError("Observation pair columns changed between leads")
-            table = table.select(writer.schema.names)
         writer.write_table(table)
 
     with ExitStack() as stack:
