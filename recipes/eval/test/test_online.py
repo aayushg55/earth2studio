@@ -1585,7 +1585,7 @@ def run_online(cfg: DictConfig) -> OnlineRun:
     )
     resume = bool(cfg.get("resume", False))
     progress = ProgressStore(progress_path(cfg), overwrite=not resume)
-    Pipeline(
+    pipeline = Pipeline(
         runner,
         output=None,
         scorer=run.scorer,
@@ -1594,12 +1594,61 @@ def run_online(cfg: DictConfig) -> OnlineRun:
         progress=progress,
         device="cpu",
         sync=run.sync,
-    ).run(run.items)
+        model_lookahead=cfg.model_lookahead,
+        prefetch_ic=cfg.prefetch_ic,
+    )
+    try:
+        pipeline.run(run.items)
+    finally:
+        run.close()
     run.finalize()
     return run
 
 
 class TestEndToEnd:
+    @pytest.mark.parametrize("overlap", [False, True])
+    @pytest.mark.parametrize("fail", [False, True])
+    def test_deferred_stats_completion(self, tmp_path, monkeypatch, fail, overlap):
+        cfg = _online_cfg(tmp_path, 2, ["scoring.online.defer_stats_writes=true"])
+        cfg.model_lookahead = cfg.prefetch_ic = overlap
+        release = threading.Event()
+        write = _ParallelZarrBackend._store
+        update = OnlineScorer.update
+        mark = ProgressStore.mark_done
+        completed = []
+        written = []
+
+        def gated_write(store, name, selection, data):
+            if name == "w_sum__t2m" and selection[0].start == 0:
+                assert release.wait(10)
+                if fail:
+                    raise RuntimeError("injected write failure")
+            write(store, name, selection, data)
+            if name == "w_sum__t2m":
+                written.append(selection[0].start)
+
+        def score(scorer, item, stream, x):
+            if item.time == T1:
+                assert not completed
+                release.set()
+            update(scorer, item, stream, x)
+
+        def record(progress, item):
+            assert len(written) == len(completed) + 1
+            mark(progress, item)
+            completed.append(item.time)
+
+        monkeypatch.setattr(_ParallelZarrBackend, "_store", gated_write)
+        monkeypatch.setattr(OnlineScorer, "update", score)
+        monkeypatch.setattr(ProgressStore, "mark_done", record)
+        if fail:
+            with pytest.raises(RuntimeError, match="injected write failure"):
+                run_online(cfg)
+            assert not completed
+        else:
+            run_online(cfg)
+            assert completed == [T0, T1]
+
     def test_persistence_ensemble_scores_its_trend(self, tmp_path) -> None:
         cfg = _online_cfg(tmp_path, members_per_rank=2)
         run = run_online(cfg)
